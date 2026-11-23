@@ -457,7 +457,9 @@ class EndpointChoice(QWidget):
 
 class Window(QMainWindow):
     def __init__(self, data_dir=DATA, *, start_background=True, install_root=None):
-        super().__init__()
+        super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowMinimizeButtonHint | Qt.WindowType.WindowMaximizeButtonHint |
+                         Qt.WindowType.WindowCloseButtonHint)
         self.setWindowTitle(f"{APP_NAME} V{APP_VERSION} · 自动代理")
         self.resize(1040, 725)
         self.setMinimumSize(760, 590)
@@ -827,6 +829,8 @@ class Window(QMainWindow):
             return
         if index != 2:
             self.lock_catalog_page()
+        if index == 3:
+            self.flush_events(entering_logs=True)
         self.pages.turn_to(index)
 
     def lock_catalog_page(self):
@@ -888,8 +892,8 @@ class Window(QMainWindow):
         self.statusBar().showMessage("进入密码已修改", 5000)
 
     @Slot()
-    def flush_events(self):
-        progress, lines = self.events.take(logs=self.log_view.isVisible())
+    def flush_events(self, *, entering_logs=False):
+        progress, lines = self.events.take(logs=entering_logs or self.log_view.isVisible())
         if progress:
             self.show_progress(*progress)
         if lines is not None:

@@ -361,7 +361,7 @@ class AIDialog(QDialog):
         self.timer.stop()
         super().hideEvent(event)
 
-    def refresh_state(self):
+    def refresh_state(self, *, entering_guide=False):
         snapshot = self.window.ai_state()
         try:
             remaining = f"{self.quota.remaining()}/{DAILY_LIMIT}"
@@ -370,7 +370,7 @@ class AIDialog(QDialog):
         mode = f"模型：{self.window.ai_model}" if self.window.ai_key else "本地指南模式"
         activity = " · 正在回复…" if self.worker is not None else ""
         self.status.setText(f"今日剩余：{remaining} · {mode}{activity}")
-        if self.pages.currentIndex() == 1 and snapshot != self.guide_snapshot:
+        if (entering_guide or self.pages.currentIndex() == 1) and snapshot != self.guide_snapshot:
             offset = self.guide_view.verticalScrollBar().value()
             header, _, guide = self.guide.partition("\n")
             self.guide_view.setMarkdown(f"{header}\n\n## 实时状态\n\n{snapshot}\n\n{guide}")
@@ -379,9 +379,9 @@ class AIDialog(QDialog):
 
     def toggle_guide(self):
         show = self.pages.currentIndex() == 0
+        self.refresh_state(entering_guide=show)
         self.pages.turn_to(1 if show else 0)
         self.guide_button.setText("返回对话" if show else "使用指南")
-        self.refresh_state()
         (self.guide_view if show else self.input).setFocus()
         if not show:
             self.reveal_timer.start()

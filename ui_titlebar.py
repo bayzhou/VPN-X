@@ -33,11 +33,13 @@ def set_dwm_value(hwnd, attribute, value):
     dwm.DwmSetWindowAttribute(hwnd, attribute, byref(setting), sizeof(setting))
 
 
-def hide_native_caption(hwnd):
+def set_resize_frame(hwnd, full_screen):
     style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
-    if style & win32con.WS_CAPTION:
-        # Keep the sizing frame so Windows can resize and snap the window.
-        win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, style & ~win32con.WS_CAPTION)
+    desired = style & ~(win32con.WS_CAPTION | win32con.WS_THICKFRAME)
+    if not full_screen:
+        desired |= win32con.WS_THICKFRAME  # Keep native edge resizing and snapping.
+    if desired != style:
+        win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, desired)
         win32gui.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
                              win32con.SWP_FRAMECHANGED | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE |
                              win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
@@ -107,7 +109,9 @@ class WindowDecoration(QWidget):
             if kind == QEvent.Type.WinIdChange:
                 hwnd = obj.effectiveWinId()
                 if hwnd:
-                    hide_native_caption(hwnd)
+                    self.configure_frame(obj, hwnd)
+                else:
+                    self.hwnd = None
             elif kind == QEvent.Type.Hide or (kind == QEvent.Type.WindowStateChange and obj.isMinimized()):
                 self.shadow.hide()
             elif kind == QEvent.Type.Move and self.shadow.isVisible():
@@ -117,17 +121,18 @@ class WindowDecoration(QWidget):
                 self.refresh_frame(obj)
         return super().eventFilter(obj, event)
 
-    def refresh_frame(self, window):
-        hwnd = int(window.winId())
-        hide_native_caption(hwnd)
-        docked = window.isMaximized() or window.isFullScreen()
+    def configure_frame(self, window, hwnd):
         if hwnd != self.hwnd:
             self.hwnd = hwnd
             self.region_shape = None
             set_dwm_value(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)
             set_dwm_value(hwnd, DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED)
+        set_resize_frame(hwnd, window.isFullScreen())
 
-        if docked:
+    def refresh_frame(self, window):
+        hwnd = int(window.winId())
+        self.configure_frame(window, hwnd)
+        if window.isMaximized() or window.isFullScreen():
             self.shadow.hide()
             if self.region_shape is not None:
                 win32gui.SetWindowRgn(hwnd, 0, True)
@@ -226,12 +231,21 @@ def window_frame_result(window, title_bar, event_type, address):
     if event_type != b"windows_generic_MSG":
         return None
     message = wintypes.MSG.from_address(int(address))
-    if message.message not in (win32con.WM_NCCALCSIZE, win32con.WM_NCHITTEST):
+    kind = message.message
+    if kind not in (win32con.WM_NCCALCSIZE, win32con.WM_NCHITTEST, win32con.WM_NCPAINT, win32con.WM_NCACTIVATE):
         return None
     hwnd = message.hWnd
+    if kind == win32con.WM_NCPAINT:
+        return 0
+    if kind == win32con.WM_NCACTIVATE:
+        if win32gui.IsIconic(hwnd):
+            return None
+        # Update activation without asking Windows to redraw a non-client title bar.
+        return win32gui.DefWindowProc(hwnd, kind, message.wParam, -1)
+
     maximized = bool(win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_MAXIMIZE)
-    if message.message == win32con.WM_NCCALCSIZE and message.wParam:
-        # Keep the native window style, but give its caption and frame space to Qt.
+    if kind == win32con.WM_NCCALCSIZE:
+        # In both forms of NCCALCSIZE the first RECT is the proposed client area.
         if maximized and not window.isFullScreen():
             rect = wintypes.RECT.from_address(message.lParam)
             monitor = win32api.MonitorFromRect((rect.left, rect.top, rect.right, rect.bottom),
@@ -239,7 +253,7 @@ def window_frame_result(window, title_bar, event_type, address):
             rect.left, rect.top, rect.right, rect.bottom = win32api.GetMonitorInfo(monitor)["Work"]
         return 0
 
-    if message.message != win32con.WM_NCHITTEST or title_bar is None:
+    if title_bar is None:
         return None
     if window.isFullScreen():
         return win32con.HTCLIENT

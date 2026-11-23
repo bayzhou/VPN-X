@@ -13,6 +13,7 @@ class PageTurn(QWidget):
         super().__init__(parent)
         self.corner_radius = corner_radius
         self.sheet = QPixmap()
+        self.revealed = QPixmap()
         self.from_right = True
         self.motion = QVariantAnimation(self)
         self.motion.setStartValue(0.0)
@@ -24,9 +25,12 @@ class PageTurn(QWidget):
         parent.installEventFilter(self)
         self.hide()
 
-    def play(self, sheet, *, from_right=True, opening=False):
+    def play(self, sheet, *, revealed=None, from_right=True, opening=False):
         self.clear()
         self.sheet = sheet
+        if revealed is not None:
+            self.revealed = revealed
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not self.revealed.isNull())
         self.from_right = from_right
         self.setGeometry(self.parentWidget().contentsRect())
         self.set_opening(opening)
@@ -47,6 +51,7 @@ class PageTurn(QWidget):
         self.motion.stop()
         self.hide()
         self.sheet = QPixmap()
+        self.revealed = QPixmap()
 
     def finish(self):
         opening = self.opening
@@ -62,13 +67,19 @@ class PageTurn(QWidget):
         if self.sheet.isNull() or self.rect().isEmpty():
             return
         progress = self.motion.currentValue()
-        if progress >= 1:
+        if progress >= 1 and self.revealed.isNull():
             return
 
         page = QRectF(self.rect())
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if not self.revealed.isNull():
+            painter.fillRect(page, self.palette().window())
+            painter.drawPixmap(page, self.revealed, QRectF(self.revealed.rect()))
+        if progress >= 1:
+            painter.end()
+            return
         if self.corner_radius:
             rounded = QPainterPath()
             rounded.addRoundedRect(page, self.corner_radius, self.corner_radius)
@@ -134,13 +145,27 @@ class PageTurnStack(QStackedWidget):
         start = self.currentIndex()
         if not 0 <= index < self.count() or index == start:
             return
+        if not self.isVisible() or not self.updatesEnabled() or start < 0:
+            self.turn.clear()
+            self.setCurrentIndex(index)
+            return
         # A quick second click starts from the visible frame of the first turn.
-        visible_page = self if self.turn.isVisible() else self.currentWidget()
-        sheet = visible_page.grab() if self.isVisible() else QPixmap()
+        sheet = self.grab()
+        next_page = self.widget(index)
+        next_page.setGeometry(self.contentsRect())
+        revealed = next_page.grab()
+        self.setUpdatesEnabled(False)
+        try:
+            self.turn.clear()
+            self.setCurrentIndex(index)
+            if not sheet.isNull() and not revealed.isNull():
+                self.turn.play(sheet, revealed=revealed, from_right=index > start)
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def resizeEvent(self, event):
         self.turn.clear()
-        self.setCurrentIndex(index)
-        if not sheet.isNull():
-            self.turn.play(sheet, from_right=index > start)
+        super().resizeEvent(event)
 
     def hideEvent(self, event):
         self.turn.clear()

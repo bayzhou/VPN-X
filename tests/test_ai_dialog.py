@@ -3,11 +3,12 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from ui_theme import light_palette
+from ui_transitions import PageTurnStack
 from vpn_x import STYLE, Window
 
 
@@ -64,3 +65,34 @@ class AIDialogTests(unittest.TestCase):
         self.assertEqual(dialog.input.text(), "VPN-X 怎么用")
         QTest.keyClick(dialog.guide_button, Qt.Key.Key_Space)
         self.assertIs(dialog.pages.currentWidget(), dialog.chat_page)
+
+    def test_rapid_page_turn_starts_from_the_completed_visible_frame(self):
+        stack = PageTurnStack()
+        self.addCleanup(stack.close)
+        stack.resize(240, 120)
+        colors = [QColor(name) for name in ("#ad1428", "#245cad", "#16925c")]
+        for color in colors:
+            page = QWidget()
+            palette = page.palette()
+            palette.setColor(QPalette.ColorRole.Window, color)
+            page.setPalette(palette)
+            page.setAutoFillBackground(True)
+            stack.addWidget(page)
+        stack.show()
+
+        def edges(sheet):
+            frame = sheet.toImage()
+            return [frame.pixelColor(x, frame.height() // 2) for x in (10, frame.width() - 10)]
+
+        stack.turn_to(1)
+        stack.turn.motion.pause()
+        stack.turn.motion.setCurrentTime(stack.turn.motion.duration() // 2)
+        self.assertEqual(edges(stack.grab()), colors[:2])
+
+        stack.turn_to(2)
+        self.assertEqual(edges(stack.turn.sheet), colors[:2])
+        self.assertEqual(edges(stack.turn.revealed), [colors[2], colors[2]])
+        stack.resize(280, 120)
+        self.assertTrue(stack.turn.sheet.isNull())
+        self.assertTrue(stack.turn.revealed.isNull())
+        self.assertEqual(edges(stack.grab()), [colors[2], colors[2]])
