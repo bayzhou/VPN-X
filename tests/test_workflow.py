@@ -71,13 +71,13 @@ class Workflow(unittest.TestCase):
         engine.profile_catalog = {a.id, b.id}
         engine.complete_profiles = {a.id}
 
-        def download(vendor, report, fetch, *, download):
+        def download(vendor, **kwargs):
             result = responses[vendor.id]
             if result is None:
                 raise VPNError("network failure")
-            return result
+            return result, []
 
-        with patch.object(engine, "sync"), patch.object(automation, "fetch_profile", side_effect=download):
+        with patch.object(engine, "sync"), patch.object(automation, "download_subscription", side_effect=download):
             engine.catalog = [a, b]
             responses = {a.id: None, b.id: recovered}
             engine.refresh(settings, background=True)
@@ -116,7 +116,9 @@ class Workflow(unittest.TestCase):
         engine.settings = settings.copy()
         engine.catalog = [vendor]
         engine.own = Mock()
-        with patch.object(engine, "sync"), patch.object(automation, "fetch_profile", return_value=replace(profile, quota=99)):
+        changed_links = replace(vendor, backup_urls=("https://backup.example/subscription",))
+        refreshed = replace(profile, vendor=changed_links, quota=99)
+        with patch.object(engine, "sync"), patch.object(automation, "download_subscription", return_value=(refreshed, [])):
             engine.refresh(settings, background=True)
             self.assertIsNone(engine.pending_profiles)
             engine.imported_settings = {"mode": "global"}
@@ -401,9 +403,10 @@ proxy-groups:
                     return package, {}, 0
                 return real_request(url, **kwargs)
 
-            def download(url, **kwargs):
-                self.assertEqual(url, provider)
-                return parse_yaml(subscription), {"subscription-userinfo": "upload=1; download=2; total=10"}
+            def download(vendor, **kwargs):
+                from catalog import parse_profile
+                self.assertEqual(vendor.urls, (provider,))
+                return parse_profile(vendor, parse_yaml(subscription), 7, engine.log, fetch), []
 
             stack.enter_context(patch.object(automation, "request_data", fetch))
             stack.enter_context(patch.object(automation, "download_subscription", download))

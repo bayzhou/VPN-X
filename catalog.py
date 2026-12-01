@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 MAGIC = b"VPN-X\x00\x01"
 MAX_DOWNLOAD = 8 * 1024 * 1024
+MAX_CATALOG_SIZE = 1024 * 1024
 DOWNLOAD_HEADERS = {"User-Agent": "clash-verge/v2.5 VPN-X/1", "Accept-Encoding": "identity"}
 DEFAULT_CHECK = "https://chatgpt.com/robots.txt"
 CLOUDFLARE_CHECK = "https://cp.cloudflare.com/generate_204"
@@ -218,6 +219,11 @@ class Vendor:
     name: str
     url: str
     priority: int | None = None
+    backup_urls: tuple[str, ...] = ()
+
+    @property
+    def urls(self):
+        return (self.url, *self.backup_urls)
 
     @property
     def id(self):
@@ -238,7 +244,14 @@ def vendors(rows):
         priority = row.get("priority")
         if priority is not None and (type(priority) is not int or not 1 <= priority <= 999):
             raise VPNError(f"{name} 的优先级须为 1–999 的整数，或留空")
-        result.append(Vendor(name, url(row.get("url"), https=True), priority))
+        links = row.get("urls", [row.get("url")])
+        if not isinstance(links, list) or not links:
+            raise VPNError(f"{name} 至少需要一条 HTTPS 订阅链接")
+        try:
+            primary, *backups = dict.fromkeys(url(link, https=True) for link in links)
+        except VPNError:
+            raise VPNError(f"{name} 包含无效的 HTTPS 订阅链接") from None
+        result.append(Vendor(name, primary, priority, tuple(backups)))
     return result
 
 
@@ -263,7 +276,14 @@ def validate_ai_model(value):
 def encrypt(rows, password, settings=None, *, ai_key=None, ai_model=None):
     if len(password) < 12:
         raise VPNError("制作文件时请使用至少 12 个字符的密钥")
-    values = [{k: val for k, val in asdict(v).items() if val is not None} for v in vendors(rows)]
+    values = []
+    for vendor in vendors(rows):
+        record = {"name": vendor.name, "url": vendor.url}
+        if vendor.backup_urls:
+            record["urls"] = vendor.urls
+        if vendor.priority is not None:
+            record["priority"] = vendor.priority
+        values.append(record)
     if settings is not None or ai_key is not None or ai_model is not None:
         values = {"vendors": values, "settings": catalog_settings(settings if settings is not None else {})}
         if ai_key is not None:
@@ -272,12 +292,14 @@ def encrypt(rows, password, settings=None, *, ai_key=None, ai_model=None):
             values["ai_model"] = validate_ai_model(ai_model)
     salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
     payload = json.dumps(values, ensure_ascii=False).encode("utf-8")
+    if len(MAGIC) + 44 + len(payload) > MAX_CATALOG_SIZE:
+        raise VPNError("加密目录超过 1 MiB，请减少订阅链接")
     return MAGIC + salt + nonce + AESGCM(_key(password, salt)).encrypt(nonce, payload, MAGIC)
 
 
 def decode_catalog_details(data, password):
     start = len(MAGIC)
-    if not data.startswith(MAGIC) or not start + 44 <= len(data) <= 1024 * 1024:
+    if not data.startswith(MAGIC) or not start + 44 <= len(data) <= MAX_CATALOG_SIZE:
         raise VPNError("不是有效的 VPN-X v1 加密目录")
     salt, nonce = data[start:start+16], data[start+16:start+28]
     try:
@@ -437,7 +459,8 @@ def parse_profile(vendor, doc, quota, log, fetch):
     raw_nodes, raw_providers, raw_groups = profile_sections(doc)
 
     def add(raw):
-        if not isinstance(raw, dict) or raw.get("type") not in TYPES:
+        kind = raw.get("type") if isinstance(raw, dict) else None
+        if not isinstance(kind, str) or kind not in TYPES:
             return None
         name = raw.get("name")
         if not isinstance(name, str) or not name or name in ("DIRECT", "REJECT", "GLOBAL"):
@@ -447,7 +470,7 @@ def parse_profile(vendor, doc, quota, log, fetch):
         if not isinstance(raw.get("server"), str) or not raw["server"]:
             return None
         key = "vx-n-" + hashlib.sha256((vendor.id+"\x00"+name).encode()).hexdigest()[:24]
-        config = scrub(raw, raw["type"])
+        config = scrub(raw, kind)
         # Preserve application header casing and keys such as Sec-WebSocket-Protocol.
         nodes.setdefault(name, Node(key, label(name), dict(config, name=key)))
         return name
@@ -460,7 +483,7 @@ def parse_profile(vendor, doc, quota, log, fetch):
             if spec.get("type") == "inline":
                 items = spec.get("payload")
             elif spec.get("type") == "http":
-                items = parse_yaml(fetch(url(spec.get("url"), https=True))[0]).get("proxies")
+                items = parse_yaml(fetch(url(spec.get("url"), https=True))).get("proxies")
             else:
                 raise VPNError("不支持本地文件型提供者")
             if not isinstance(items, list):
@@ -537,15 +560,6 @@ def parse_profile(vendor, doc, quota, log, fetch):
                 name += "（其他）"
             groups[name] = remaining_nodes
     return Profile(vendor, nodes, groups, quota)
-
-
-def fetch_profile(vendor, log, fetch=request_data, *, download=None):
-    if download is None:
-        data, headers, _ = fetch(vendor.url)
-        document = parse_yaml(data)
-    else:
-        document, headers = download(vendor.url)
-    return parse_profile(vendor, document, remaining(headers.get("subscription-userinfo", "")), log, fetch)
 
 
 REGIONS = {

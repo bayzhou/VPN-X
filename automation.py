@@ -6,8 +6,8 @@ from threading import Event
 import time
 
 from catalog import (
-    CatalogSource, PUBLIC_SETTINGS, CatalogDownloadError, VPNError, atomic,
-    decode_catalog_details, fetch_profile,
+    MAX_CATALOG_SIZE, CatalogSource, PUBLIC_SETTINGS, CatalogDownloadError, VPNError, atomic,
+    decode_catalog_details,
     region_rank, request_data, url,
 )
 from subscription_refresh import download_subscription
@@ -110,13 +110,13 @@ class Engine:
                 self.log("读取本机加密目录")
                 from pathlib import Path
                 with Path(path).open("rb") as f:
-                    payload = f.read(1024 * 1024 + 1)
+                    payload = f.read(MAX_CATALOG_SIZE + 1)
             else:
                 self.progress("下载加密目录", 0, 0)
                 self.log("下载加密订阅目录")
                 try:
                     payload, _, _ = self.retry(lambda attempt: request_data(
-                        source.url, limit=1024 * 1024, revalidate=True,
+                        source.url, limit=MAX_CATALOG_SIZE, revalidate=True,
                         **({"proxy": self.own.probe} if attempt and self.current and self.own.probe else {})),
                         "下载加密目录")
                 except VPNError as e:
@@ -156,21 +156,8 @@ class Engine:
 
         def update(vendor):
             self.cancelled()
-            self.log(f"{vendor.name}：更新订阅")
-            issues = []
-
-            def report(message):
-                issues.append(vendor.name)
-                self.log(message)
-
-            def fetch(address):
-                return self.retry(lambda attempt: request_data(address, proxy=proxy if attempt else None),
-                                  f"{vendor.name}节点源请求")
-
-            def download(address):
-                return download_subscription(address, proxy=proxy, cancelled=self.cancelled)
-
-            return fetch_profile(vendor, report, fetch, download=download), issues
+            self.log(f"{vendor.name}：更新订阅（{len(vendor.urls)} 条链接）")
+            return download_subscription(vendor, proxy=proxy, cancelled=self.cancelled, require_complete=background)
 
         with ThreadPoolExecutor(max_workers=6) as pool:
             jobs = {pool.submit(update, v): v for v in self.catalog}
@@ -181,6 +168,8 @@ class Engine:
                     p, issues = job.result()
                     if issues:
                         self.failures.append(f"{v.name}（部分节点源失败）")
+                        for message in issues:
+                            self.log(message)
                     if p.nodes and (not issues or not background):
                         profiles[v.id] = p
                         if not issues:
@@ -236,7 +225,7 @@ class Engine:
     @staticmethod
     def profiles_differ(left, right, comparable):
         def layout(profiles):
-            return {p.vendor.id: (p.vendor, p.nodes, tuple(p.groups.items()))
+            return {p.vendor.id: (p.vendor.name, p.vendor.priority, p.nodes, tuple(p.groups.items()))
                     for p in profiles if p.vendor.id in comparable}
         before, after = layout(left), layout(right)
         return any(before[key] != after[key] for key in before.keys() & after.keys())

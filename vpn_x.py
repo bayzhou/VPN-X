@@ -243,16 +243,20 @@ class CatalogEditor(QWidget):
         self.rows.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.rows.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.rows.setColumnWidth(0, 150)
+        self.set_links(0, [])
+        self.rows.setCurrentCell(0, 0)
+        self.rows.cellDoubleClicked.connect(self.open_links_cell)
         box.addWidget(self.rows, 1)
         bar = QHBoxLayout()
-        bar.addWidget(button("添加厂商", lambda: self.rows.insertRow(self.rows.rowCount())))
+        bar.addWidget(button("添加厂商", self.add_vendor))
+        bar.addWidget(button("编辑订阅链接", self.edit_links))
         bar.addWidget(button("删除当前行", self.remove))
         bar.addStretch()
         bar.addWidget(button("修改进入密码", parent.change_page_password))
         bar.addWidget(button("导出 .vxp", self.save, True))
         box.addLayout(bar)
         box.addWidget(banner("厂商优先级填 1–999，数字越小越优先；留空排在已设置的厂商之后。", "muted"))
-        box.addWidget(banner("导出文件会包含订阅、厂商优先级和可同步的软件配置。", "muted"))
+        box.addWidget(banner("双击订阅链接列可编辑同一厂商的多条链接，每行填写一条。", "muted"))
 
     def show_source(self, source):
         self.source_url.setText(source.url)
@@ -308,16 +312,43 @@ class CatalogEditor(QWidget):
         if row != -1:
             self.rows.removeRow(row)
 
+    def add_vendor(self):
+        row = self.rows.rowCount()
+        self.rows.insertRow(row)
+        self.set_links(row, [])
+        self.rows.setCurrentCell(row, 0)
+
+    def set_links(self, row, links):
+        cell = QTableWidgetItem(f"{len(links)} 条订阅链接" if links else "")
+        cell.setData(Qt.ItemDataRole.UserRole, list(links))
+        cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        self.rows.setItem(row, 1, cell)
+
+    def open_links_cell(self, _row, column):
+        if column == 1:
+            self.edit_links()
+
+    def edit_links(self):
+        row = self.rows.currentRow()
+        if row < 0:
+            return
+        current = self.rows.item(row, 1).data(Qt.ItemDataRole.UserRole)
+        text, accepted = QInputDialog.getMultiLineText(self, "编辑订阅链接", "每行填写一个 HTTPS 订阅链接", "\n".join(current))
+        if accepted:
+            links = list(dict.fromkeys(line.strip() for line in text.splitlines() if line.strip()))
+            self.set_links(row, links)
+
     def save(self):
         try:
             rows = []
             for row in range(self.rows.rowCount()):
-                name, address, priority = [self.rows.item(row, col).text().strip()
-                                           if self.rows.item(row, col) else "" for col in range(3)]
-                if name or address or priority:
+                name, priority = [self.rows.item(row, col).text().strip()
+                                  if self.rows.item(row, col) else "" for col in (0, 2)]
+                links = self.rows.item(row, 1).data(Qt.ItemDataRole.UserRole)
+                if name or links or priority:
                     if priority and not re.fullmatch(r"[0-9]{1,3}", priority):
                         raise VPNError(f"第 {row + 1} 行的厂商优先级须为 1–999 的整数，或留空")
-                    rows.append({"name": name, "url": address, "priority": int(priority) if priority else None})
+                    rows.append({"name": name, "urls": links, "priority": int(priority) if priority else None})
             source = self.current_source()
             if not source.configured:
                 raise VPNError("请先填写 VXP 链接和密钥")
@@ -854,12 +885,13 @@ class Window(QMainWindow):
         self.catalog_editor.ai_key.setText(self.ai_key)
         self.catalog_editor.ai_model.set_address(self.ai_model)
         table = self.catalog_editor.rows
-        if table.rowCount() == 1 and all(table.item(0, col) is None for col in range(table.columnCount())):
+        if table.rowCount() == 1 and all(not table.item(0, col) or not table.item(0, col).text()
+                                         for col in range(table.columnCount())):
             for index, vendor in enumerate(self.engine.catalog or []):
                 if index:
                     table.insertRow(index)
                 table.setItem(index, 0, QTableWidgetItem(vendor.name))
-                table.setItem(index, 1, QTableWidgetItem(vendor.url))
+                self.catalog_editor.set_links(index, vendor.urls)
                 if vendor.priority is not None:
                     table.setItem(index, 2, QTableWidgetItem(str(vendor.priority)))
         self.catalog_stack.turn_to(1)
