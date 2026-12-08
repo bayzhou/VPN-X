@@ -4,6 +4,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import shutil
+import socket
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
@@ -32,6 +33,10 @@ def outbound(code, hits=None, latency=0):
 
         def do_CONNECT(self):
             self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            if self.path == "example.invalid:9443":
+                while data := self.rfile.readline():
+                    self.wfile.write(data)
+                return
             self.rfile.readline()
             while self.rfile.readline() not in (b"\r\n", b""):
                 pass
@@ -65,6 +70,7 @@ class Workflow(unittest.TestCase):
         old, recovered, new = map(profile, (a, b, c))
         settings = dict(automation.DEFAULTS, regions="香港")
         engine.own = Mock()
+        engine.own.latest_provider = "vpnx-nodes-a"
         engine.current = engine.list_candidates([old])[0]
         engine.settings = settings.copy()
         engine.live_profiles = engine.profiles = [old]
@@ -83,53 +89,72 @@ class Workflow(unittest.TestCase):
             engine.refresh(settings, background=True)
             self.assertIsNone(engine.pending_profiles)
             self.assertEqual(engine.pending_revision, 0)
+            self.assertEqual(engine.profiles, [old, recovered])
+            engine.own.refresh_nodes.assert_called_once_with([old, recovered], engine.current)
 
-            # Confirmed catalog addition counts even when the new vendor is unreachable.
+            # Keep failed vendors in the catalog while showing only the nodes available.
             engine.catalog = [a, b, c]
-            responses = {a.id: None, b.id: recovered, c.id: None}
+            responses = {a.id: None, b.id: None, c.id: None}
             engine.refresh(settings, background=True)
-            self.assertEqual(engine.pending_catalog, {a.id, b.id, c.id})
-            self.assertEqual(engine.pending_profiles, [old, recovered])
-            self.assertEqual(engine.pending_revision, 1)
+            self.assertEqual(engine.profile_catalog, {a.id, b.id, c.id})
+            self.assertEqual(engine.profiles, [old, recovered])
+            self.assertIsNone(engine.pending_profiles)
+            self.assertEqual(engine.own.refresh_nodes.call_count, 1)
             responses[c.id] = new
             engine.refresh(settings, background=True)
-            self.assertEqual(engine.pending_profiles, [old, recovered, new])
-            self.assertEqual(engine.pending_revision, 1)
+            self.assertEqual(engine.profiles, [old, recovered, new])
+            self.assertIsNone(engine.pending_profiles)
 
-            # Removing the initially unreachable vendor also counts as a catalog change.
+            engine.backups = {c.identity: (c, time.monotonic())
+                              for c in engine.list_candidates([recovered, new])}
             engine.catalog = [a]
             responses = {a.id: None}
             engine.refresh(settings, background=True)
-            self.assertEqual(engine.pending_catalog, {a.id})
-            self.assertEqual(engine.pending_profiles, [old])
-            self.assertEqual(engine.pending_revision, 2)
+            self.assertEqual(engine.profile_catalog, {a.id})
+            self.assertEqual(engine.profiles, [old])
+            self.assertEqual(engine.backups, {})
+            self.assertEqual(engine.pending_revision, 0)
+
+            engine.catalog = [b]
+            responses = {b.id: recovered}
+            engine.refresh(settings, background=True)
+            self.assertEqual(engine.pending_profiles, [recovered])
+            self.assertIn("当前节点", engine.pending_reason)
+            self.assertEqual(engine.pending_revision, 1)
+            self.assertEqual(engine.profiles, [old])
         engine.own.restore.assert_not_called()
 
-    def test_background_refresh_only_notifies_for_new_profile_or_settings_changes(self):
+    def test_background_refresh_only_notifies_for_runtime_settings_changes(self):
         engine = automation.Engine(lambda *_: None)
         vendor = Vendor("Demo", "https://vendor.example/subscription")
         node = Node("test-node", "香港示例", {"server": "node.example"})
         profile = Profile(vendor, {node.key: node}, {"Proxy": [node]}, 100)
-        settings = dict(automation.DEFAULTS, regions="香港")
+        settings = dict(automation.DEFAULTS, regions="香港", direct_hosts="example.com")
         engine.current = engine.list_candidates([profile])[0]
         engine.live_profiles = engine.profiles = [profile]
         engine.settings = settings.copy()
         engine.catalog = [vendor]
         engine.own = Mock()
+        engine.own.latest_provider = None
         changed_links = replace(vendor, backup_urls=("https://backup.example/subscription",))
         refreshed = replace(profile, vendor=changed_links, quota=99)
         with patch.object(engine, "sync"), patch.object(automation, "download_subscription", return_value=(refreshed, [])):
             engine.refresh(settings, background=True)
             self.assertIsNone(engine.pending_profiles)
-            engine.imported_settings = {"mode": "global"}
+            self.assertEqual(engine.profiles[0].quota, 99)
+            engine.imported_settings = {"regions": "日本", "hours": 12, "direct_hosts": "*.EXAMPLE.COM"}
             engine.refresh(settings, background=True)
-            self.assertEqual(engine.pending_settings["mode"], "global")
+            self.assertIsNone(engine.pending_profiles)
+            self.assertEqual(engine.settings["regions"], "日本")
+            engine.imported_settings = {"direct_hosts": "*.office.example，10.9.8.7"}
+            engine.refresh(settings, background=True)
+            self.assertEqual(engine.pending_settings["direct_hosts"], "*.office.example，10.9.8.7")
             self.assertEqual(engine.pending_revision, 1)
             engine.refresh(settings, background=True)
             self.assertEqual(engine.pending_revision, 1)
         engine.own.restore.assert_not_called()
         engine.own.begin.assert_not_called()
-        self.assertEqual(engine.settings["mode"], "rule")
+        self.assertEqual(engine.settings["direct_hosts"], "*.EXAMPLE.COM")
 
     def test_confirmed_subscription_restart_uses_cached_profiles_and_prefers_current_node(self):
         engine = automation.Engine(lambda *_: None)
@@ -340,7 +365,8 @@ class Workflow(unittest.TestCase):
         address = "https://catalog.example/catalog.vxp"
         source = CatalogSource(address, "test-source-key")
         password = source.key
-        exported_settings = {"regions": "香港，日本，新加坡", "network": "system"}
+        exported_settings = {"regions": "香港，日本，新加坡", "network": "system",
+                             "direct_hosts": "*.office.example，10.9.8.7"}
         package = encrypt([{"name": "Demo", "url": provider, "priority": 2}], password, exported_settings)
         self.assertEqual(decrypt(package, password)[0], Vendor("Demo", provider, 2))
         self.assertEqual(decode_catalog(package, password)[1], exported_settings)
@@ -414,7 +440,7 @@ proxy-groups:
             source.save(source_file)
             settings = dict(automation.DEFAULTS, **CatalogSource.load(source_file).settings())
             settings["check"] = "http://example.invalid/check"
-            settings["direct_hosts"] = "*.office.example"
+            settings["direct_hosts"] = "*.local.example"
             with patch.object(automation, "request_data", side_effect=VPNError("network failure")):
                 with self.assertRaises(CatalogDownloadError):
                     engine.refresh(settings)
@@ -430,6 +456,7 @@ proxy-groups:
             live_rules = {(rule["type"].lower(), rule["payload"].lower(), rule["proxy"])
                           for rule in engine.own.core.call("GET", "/rules")["rules"]}
             self.assertIn(("domainsuffix", "office.example", "DIRECT"), live_rules)
+            self.assertNotIn(("domainsuffix", "local.example", "DIRECT"), live_rules)
             self.assertIn(("domainsuffix", "cn", "DIRECT"), live_rules)
             if "geosite.dat" in geo_assets:
                 self.assertIn(("geosite", "cn", "DIRECT"), live_rules)
@@ -453,22 +480,64 @@ proxy-groups:
             self.assertIn("*.office.example", windows[2].split(";"))
             process = engine.own.headless.process
             current = engine.current
-            first_group = engine.own.group_keys[(current.vendor.id, current.group)]
+            core = engine.own.core
+            selected = core.proxy_info(verge.ACTIVE)["now"]
+            selected_provider, _ = engine.own.selection
+            selected_route = f"/providers/proxies/{selected_provider}/{selected}"
+            adapter_id = core.call("GET", selected_route)["id"]
             previous_proxy = windows[:]
-            subscription = subscription.replace(b"proxies:\n", b"proxies:\n  - {name: New, type: http, server: 127.0.0.1, port: 12345}\n", 1)
-            engine.refresh(settings, background=True)
+            subscription = subscription.replace(b"proxies:\n", (
+                f"proxies:\n  - {{name: New, type: http, server: 127.0.0.1, port: {second}}}\n"
+            ).encode(), 1).replace("新加坡备选, 美国]}".encode(), "新加坡备选, New]}".encode())
+            subscription = subscription.replace(
+                f"  - {{name: 美国, type: http, server: 127.0.0.1, port: {other_region}}}\n".encode(), b"")
+            with socket.create_connection(("127.0.0.1", engine.own.mixed), timeout=5) as connection:
+                with connection.makefile("rwb", buffering=0) as wire:
+                    wire.write(b"CONNECT example.invalid:9443 HTTP/1.1\r\nHost: example.invalid:9443\r\n\r\n")
+                    self.assertIn(b"200", wire.readline())
+                    self.assertEqual(wire.readline(), b"\r\n")
+                    wire.write(b"before\n")
+                    self.assertEqual(wire.readline(), b"before\n")
+                    with patch.object(core, "reload", side_effect=AssertionError("must not reload")):
+                        engine.refresh(settings, background=True)
+                    wire.write(b"after\n")
+                    self.assertEqual(wire.readline(), b"after\n")
             self.assertEqual(windows, previous_proxy)
             self.assertIs(engine.own.headless.process, process)
             self.assertIs(engine.current, current)
-            self.assertEqual(engine.own.core.proxy_info(first_group)["now"], current.node.key)
-            self.assertNotIn("New", engine.profiles[0].nodes)
-            self.assertIn("New", engine.pending_profiles[0].nodes)
+            self.assertEqual(core.proxy_info(verge.ACTIVE)["now"], selected)
+            self.assertEqual(core.call("GET", selected_route)["id"], adapter_id)
+            self.assertIsNone(engine.pending_profiles)
+            self.assertIn("New", engine.profiles[0].nodes)
+            self.assertNotIn("美国", engine.profiles[0].nodes)
+            new = next(c for c in engine.list_candidates(engine.profiles) if c.node.name == "New")
+            self.assertGreater(engine.own.probe_candidate(new, settings["check"]), 0)
+            self.assertTrue(any("已静默刷新节点：新增 1、移除 1" in line for line in logs))
             with self.assertRaises(VPNError):
                 engine.test_and_use(settings, results["香港优先"])
-            self.assertEqual(engine.own.core.proxy_info(first_group)["now"], current.node.key)
+            self.assertEqual(core.proxy_info(verge.ACTIVE)["now"], selected)
             self.assertIs(engine.current, current)
+            engine.test_and_use(settings, new)
+            self.assertEqual(engine.current.node.name, "New")
+            new_selection = core.proxy_info(verge.ACTIVE)["now"]
+            new_provider, _ = engine.own.selection
+            new_route = f"/providers/proxies/{new_provider}/{new_selection}"
+            new_adapter_id = core.call("GET", new_route)["id"]
+            updated_port = f"{{name: 日本备选, type: http, server: 127.0.0.1, port: {first}}}".encode()
+            subscription = subscription.replace(updated_port, updated_port.replace(str(first).encode(), str(second).encode()))
+            engine.refresh(settings, background=True)
+            self.assertIsNone(engine.pending_profiles)
+            self.assertNotEqual(engine.own.latest_provider, new_provider)
+            self.assertEqual(core.call("GET", new_route)["id"], new_adapter_id)
+            current = next(c for c in engine.list_candidates(engine.profiles) if c.identity == current.identity)
+            engine.test_and_use(settings, current)
+            self.assertEqual(engine.current.node.name, "日本备选")
+            new_settings = dict(exported_settings, direct_hosts="*.new-office.example")
+            package = encrypt([{"name": "Demo", "url": provider, "priority": 2}], password, new_settings)
+            engine.refresh(settings, background=True)
+            self.assertEqual(engine.pending_reason, "自定义直连规则已变化")
             with patch.object(engine, "refresh", side_effect=AssertionError("must not fetch")):
-                engine.restart(dict(settings, **exported_settings))
+                engine.restart(dict(settings, **new_settings))
             self.assertEqual(engine.current.node.name, "日本备选")
             self.assertIn("New", engine.profiles[0].nodes)
             engine.restart(settings)

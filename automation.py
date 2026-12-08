@@ -4,16 +4,17 @@ from dataclasses import dataclass
 import random
 from threading import Event
 import time
+from urllib.parse import urlsplit
 
 from catalog import (
     MAX_CATALOG_SIZE, CatalogSource, PUBLIC_SETTINGS, CatalogDownloadError, VPNError, atomic,
-    decode_catalog_details,
+    decode_catalog_details, direct_hosts,
     region_rank, request_data, url,
 )
 from subscription_refresh import download_subscription
 from verge import Bench, DATA, Ownership, ensure_verge, find_verge
 
-DEFAULTS = dict(PUBLIC_SETTINGS, direct_hosts="", proxy_settings_locked=False, **CatalogSource().settings())
+DEFAULTS = dict(PUBLIC_SETTINGS, proxy_settings_locked=False, **CatalogSource().settings())
 HEALTH_INTERVAL = 5 * 60
 BACKUP_INTERVAL = 10 * 60
 BACKUP_LIFETIME = 2 * BACKUP_INTERVAL + HEALTH_INTERVAL
@@ -78,6 +79,7 @@ class Engine:
         self.pending_catalog = None
         self.pending_complete = None
         self.pending_settings = None
+        self.pending_reason = None
         self.pending_revision = 0
         self.backups = {}
         self.health_failures = 0
@@ -185,50 +187,108 @@ class Engine:
         updated = [profiles[v.id] for v in self.catalog if v.id in profiles]
         catalog_ids = {v.id for v in self.catalog}
         if background and self.current:
-            # Keep every active core and its node definitions untouched. Failed vendors retain
-            # their previous profiles until a later refresh succeeds.
-            baseline = self.profile_catalog if self.profile_catalog is not None else {p.vendor.id for p in self.live_profiles}
-            baseline_complete = self.complete_profiles if self.complete_profiles is not None else baseline
-            previous = {p.vendor.id: p for p in (self.pending_profiles if self.pending_profiles is not None else self.live_profiles)}
-            previous_complete = self.pending_complete if self.pending_complete is not None else baseline_complete
-            pending = [profiles.get(v.id, previous.get(v.id)) for v in self.catalog if v.id in profiles or v.id in previous]
-            if not pending:
-                raise VPNError("没有可用的订阅数据，已保留当前代理")
-            pending_complete = complete | ((previous_complete - profiles.keys()) & catalog_ids)
-            desired = dict(settings, **self.imported_settings)
-            changed = (catalog_ids != baseline or self.profiles_differ(
-                pending, self.live_profiles, pending_complete & baseline_complete)
-                       or any(desired.get(k) != (self.settings or {}).get(k) for k in (*PUBLIC_SETTINGS, "direct_hosts")))
-            same_pending = (self.pending_profiles is not None
-                            and catalog_ids == self.pending_catalog
-                            and not self.profiles_differ(pending, self.pending_profiles, pending_complete & previous_complete)
-                            and desired == self.pending_settings)
-            if changed and not same_pending:
-                self.pending_revision += 1
-            self.pending_profiles = pending if changed else None
-            self.pending_catalog = catalog_ids if changed else None
-            self.pending_complete = pending_complete if changed else None
-            self.pending_settings = desired if changed else None
-            self.log("已缓存订阅变更，等待用户确认重启" if changed else "订阅和配置没有变化，当前代理保持不变")
+            self.refresh_live(profiles, catalog_ids, complete, dict(settings, **self.imported_settings))
         else:
             if not updated:
                 raise VPNError("所有订阅更新失败，请查看日志")
             self.profiles = updated
             self.profile_catalog = catalog_ids
             self.complete_profiles = complete
-            self.pending_profiles = None
-            self.pending_catalog = None
-            self.pending_complete = None
-            self.pending_settings = None
+            self.clear_pending()
             self.results = []
 
-    @staticmethod
-    def profiles_differ(left, right, comparable):
-        def layout(profiles):
-            return {p.vendor.id: (p.vendor.name, p.vendor.priority, p.nodes, tuple(p.groups.items()))
-                    for p in profiles if p.vendor.id in comparable}
-        before, after = layout(left), layout(right)
-        return any(before[key] != after[key] for key in before.keys() & after.keys())
+    def clear_pending(self):
+        self.pending_profiles = self.pending_catalog = self.pending_complete = None
+        self.pending_settings = self.pending_reason = None
+
+    def refresh_live(self, downloaded, catalog_ids, complete, desired):
+        previous = self.pending_profiles if self.pending_profiles is not None else self.live_profiles
+        previous = {p.vendor.id: p for p in previous}
+        known_complete = self.pending_complete if self.pending_profiles is not None else self.complete_profiles
+        # A failed request does not prove that a vendor changed or removed its nodes.
+        updated = [downloaded.get(v.id, previous.get(v.id)) for v in self.catalog
+                   if v.id in downloaded or v.id in previous]
+        complete |= ((known_complete if known_complete is not None else previous.keys()) - downloaded.keys()) & catalog_ids
+        candidates = {c.identity: c for c in self.list_candidates(updated)}
+        current = self.current
+        replacement = candidates.get(current.identity)
+        dynamic = bool(self.own.latest_provider)
+        if dynamic and replacement is None:
+            replacement = next((c for c in candidates.values() if c.vendor.id == current.vendor.id
+                                and c.node == current.node), None)
+
+        before = {n.key: n.config for p in self.live_profiles for n in p.nodes.values()}
+        after = {n.key: n.config for p in updated for n in p.nodes.values()}
+        reason = self.restart_reason(desired, replacement)
+        if not reason and dynamic and before != after:
+            try:
+                self.own.refresh_nodes(updated, current)
+            except (OSError, VPNError) as exc:
+                self.clear_pending()
+                detail = str(exc) if isinstance(exc, VPNError) else "无法写入内核节点文件"
+                raise VPNError(f"节点热刷新失败，保留当前代理：{detail}") from None
+        if not reason and not dynamic:
+            loaded_groups = {(c.vendor.id, c.group, c.node.key) for c in self.list_candidates(self.live_profiles)}
+            if before != after or loaded_groups != candidates.keys():
+                reason = "当前使用 Clash Verge 兼容模式，需要重载内核才能应用新的节点列表"
+        if reason:
+            if reason != self.pending_reason:
+                self.pending_revision += 1
+            self.pending_profiles, self.pending_catalog, self.pending_complete = updated, catalog_ids, complete
+            self.pending_settings, self.pending_reason = desired, reason
+            self.log(f"订阅变更待应用：{reason}。当前代理继续运行")
+            return
+
+        check_changed = self.settings["check"] != desired["check"]
+        if check_changed:
+            self.health_failures = 0
+            current.delay = None
+
+        def refreshed(old):
+            new = candidates.get(old.identity)
+            if new and new.node == old.node:
+                new.delay, new.verified = old.delay, old.verified
+                return new
+            return None
+
+        self.results = [] if check_changed else [new for c in self.results if (new := refreshed(c)) is not None]
+        self.queue = [] if check_changed else [new for c in self.queue if (new := refreshed(c)) is not None]
+        priorities = preferred_regions(desired)
+        self.backups = {} if check_changed else {
+            key: (new, checked_at) for key, (c, checked_at) in self.backups.items()
+            if (new := refreshed(c)) is not None and new.node.key != current.node.key
+            and region_rank(new.node.name, priorities) < len(priorities)}
+        current.vendor, current.group, current.node, current.quota = (
+            replacement.vendor, replacement.group, replacement.node, replacement.quota)
+        changed = updated != self.live_profiles or catalog_ids != self.profile_catalog or desired != self.settings
+        self.profiles = self.live_profiles = updated
+        self.profile_catalog, self.complete_profiles = catalog_ids, complete
+        self.settings = desired
+        self.clear_pending()
+        added, removed = len(after.keys() - before.keys()), len(before.keys() - after.keys())
+        modified = sum(before[key] != after[key] for key in before.keys() & after.keys())
+        if added or removed or modified:
+            self.log(f"已静默刷新节点：新增 {added}、移除 {removed}、修改 {modified}。当前出口保持原连接")
+        elif changed:
+            self.log("已静默同步订阅资料和设置，当前出口保持原连接")
+        else:
+            self.log("本次订阅核对无变化")
+
+    def restart_reason(self, desired, replacement):
+        changes = [name for key, name in (("network", "代理方式"), ("mode", "代理模式"))
+                   if desired[key] != self.settings[key]]
+        if [set(part) for part in direct_hosts(desired["direct_hosts"])] != [
+                set(part) for part in direct_hosts(self.settings["direct_hosts"])]:
+            changes.append("自定义直连规则")
+        if (desired["mode"] == "rule" and urlsplit(desired["check"]).hostname !=
+                urlsplit(self.settings["check"]).hostname):
+            changes.append("连接测试域名的分流规则")
+        reasons = ["、".join(changes) + "已变化"] if changes else []
+        if replacement is None:
+            reasons.append("当前节点已从订阅移除")
+        elif replacement.node != self.current.node:
+            reasons.append("当前节点的连接参数已变化")
+        return "。".join(reasons)
 
     def test_candidates(self, settings, choice, *, region=None):
         priorities = preferred_regions(settings)
@@ -513,7 +573,7 @@ class Engine:
             self.profiles, self.pending_profiles = self.pending_profiles, None
             self.profile_catalog, self.pending_catalog = self.pending_catalog, None
             self.complete_profiles, self.pending_complete = self.pending_complete, None
-            self.pending_settings = None
+            self.clear_pending()
             self.results = []
 
     def shutdown(self):

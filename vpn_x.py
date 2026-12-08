@@ -37,7 +37,7 @@ from automation import BACKUP_INTERVAL, DEFAULTS, HEALTH_INTERVAL, Engine
 from catalog import (
     CLOUDFLARE_CHECK, DEFAULT_AI_MODEL, DEFAULT_CHECK, PUBLIC_SETTINGS, SOURCE_FILENAME,
     CatalogDownloadError, CatalogSource, VPNError, atomic, catalog_settings, check_page_password,
-    direct_hosts, encrypt, load_catalog_source, page_password_hash,
+    encrypt, load_catalog_source, page_password_hash,
 )
 from verge import Bench, DATA, LEGACY_DATA, find_verge
 import updates
@@ -811,7 +811,7 @@ class Window(QMainWindow):
         exceptions = self.fields["direct_hosts"] = QLineEdit()
         exceptions.setMaxLength(2000)
         exceptions.setPlaceholderText("例如：*.office.example.com, 10.1.2.3")
-        exceptions.setToolTip("规则模式下直连；使用 Windows 系统代理时，也加入系统代理例外。仅保存到本机。")
+        exceptions.setToolTip("规则模式下直连。使用 Windows 系统代理时，也加入系统代理例外。随 VXP 导出和同步。")
         form.addRow("自定义直连地址", exceptions)
         box.addWidget(self.settings_form)
         regions.textEdited.connect(self.schedule_save)
@@ -987,11 +987,10 @@ class Window(QMainWindow):
                     self.page_hash = page_hash
                 if not saved.get("endpoint_presets") and saved.get("check") == CLOUDFLARE_CHECK:
                     saved["check"] = DEFAULT_CHECK
-                data.update(catalog_settings({k: saved[k] for k in PUBLIC_SETTINGS if k in saved}))
+                data.update(catalog_settings({k: saved[k] for k in PUBLIC_SETTINGS if k in saved and k != "direct_hosts"}))
                 data["proxy_settings_locked"] = saved.get("proxy_settings_locked") is True
-                exceptions = saved.get("direct_hosts", "")
-                direct_hosts(exceptions)
-                data["direct_hosts"] = exceptions
+                if "direct_hosts" in saved:
+                    data.update(catalog_settings({"direct_hosts": saved["direct_hosts"]}))
                 if saved.get("catalog_source_id") == self.catalog_source.identity():
                     self.next_sync = float(saved.get("next_sync", 0))
                 self.engine.last_sync = saved.get("last_sync")
@@ -1028,10 +1027,8 @@ class Window(QMainWindow):
                 result[key] = field.value()
             else:
                 result[key] = field.text().strip()
-        exceptions = result.pop("direct_hosts")
-        direct_hosts(exceptions)
-        return dict(catalog_settings(result), direct_hosts=exceptions,
-                    proxy_settings_locked=self.proxy_lock_button.isChecked(), **self.catalog_source.settings())
+        return dict(catalog_settings(result), proxy_settings_locked=self.proxy_lock_button.isChecked(),
+                    **self.catalog_source.settings())
 
     def save_settings(self, data):
         if hasattr(self, "saved") and any(data[k] != self.saved[k] for k in ("catalog", "password", "hours")):
@@ -1287,8 +1284,8 @@ class Window(QMainWindow):
         prompt = QMessageBox(self)
         self.subscription_prompt = prompt
         prompt.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        prompt.setWindowTitle("订阅更新已下载")
-        prompt.setText("订阅、节点或配置有变化。是否现在重启代理并应用已下载的内容？")
+        prompt.setWindowTitle("订阅变更需要重启代理")
+        prompt.setText(f"{self.engine.pending_reason}。是否现在重启代理并应用已下载的内容？")
         prompt.setInformativeText("重启会短暂中断连接。选择稍后会继续使用当前代理，可在主页点击「重启」应用。")
         apply_now = prompt.addButton("现在重启", QMessageBox.ButtonRole.AcceptRole)
         later = prompt.addButton("稍后", QMessageBox.ButtonRole.RejectRole)

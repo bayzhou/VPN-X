@@ -28,7 +28,7 @@ DEFAULT_CHECK = "https://chatgpt.com/robots.txt"
 CLOUDFLARE_CHECK = "https://cp.cloudflare.com/generate_204"
 SOURCE_FILENAME = "catalog-source.json"
 DEFAULT_AI_MODEL = "deepseek-flash"
-PUBLIC_SETTINGS = dict(check=DEFAULT_CHECK, hours=24, regions="", network="tun", mode="rule")
+PUBLIC_SETTINGS = dict(check=DEFAULT_CHECK, hours=24, regions="", network="tun", mode="rule", direct_hosts="")
 
 
 class VPNError(Exception):
@@ -75,6 +75,8 @@ def catalog_settings(value):
             raise VPNError("目录中的软件配置格式无效")
         if key == "check":
             url(setting)
+        elif key == "direct_hosts":
+            direct_hosts(setting)
         elif ((key == "hours" and not 1 <= setting <= 720)
               or (key == "network" and setting not in ("tun", "system"))
               or (key == "mode" and setting not in ("rule", "global"))
@@ -285,7 +287,11 @@ def encrypt(rows, password, settings=None, *, ai_key=None, ai_model=None):
             record["priority"] = vendor.priority
         values.append(record)
     if settings is not None or ai_key is not None or ai_model is not None:
-        values = {"vendors": values, "settings": catalog_settings(settings if settings is not None else {})}
+        config = catalog_settings(settings if settings is not None else {})
+        if "direct_hosts" in config:
+            # Older clients reject unfamiliar settings keys but ignore additional vendor fields.
+            values[0]["direct_hosts"] = config.pop("direct_hosts")
+        values = {"vendors": values, "settings": config}
         if ai_key is not None:
             values["ai_key"] = validate_ai_key(ai_key)
         if ai_model is not None:
@@ -310,7 +316,12 @@ def decode_catalog_details(data, password):
     if isinstance(value, list):
         return vendors(value), {}, "", DEFAULT_AI_MODEL
     if isinstance(value, dict) and {"vendors", "settings"} <= value.keys() <= {"vendors", "settings", "ai_key", "ai_model"}:
-        return (vendors(value["vendors"]), catalog_settings(value["settings"]), validate_ai_key(value.get("ai_key", "")),
+        rows = value["vendors"]
+        parsed = vendors(rows)
+        settings = catalog_settings(value["settings"])
+        if "direct_hosts" in rows[0]:
+            settings.update(catalog_settings({"direct_hosts": rows[0]["direct_hosts"]}))
+        return (parsed, settings, validate_ai_key(value.get("ai_key", "")),
                 validate_ai_model(value.get("ai_model", DEFAULT_AI_MODEL)))
     raise VPNError("加密目录的内容格式无效")
 

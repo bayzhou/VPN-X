@@ -35,6 +35,7 @@ VERGE_HOME = Path(os.environ["APPDATA"]) / VERGE_APP_ID
 LEGACY_DATA = Path(os.environ["LOCALAPPDATA"]) / "VPN-X"
 DATA = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 ACTIVE = "VPN-X 出口"
+NODE_PROVIDERS = ("vpnx-nodes-a", "vpnx-nodes-b")
 HIDDEN = "vx-managed-session"
 CREATE_NO_WINDOW = 0x08000000
 INSTALLER_NAME = re.compile(r"Clash[. ]Verge_(\d+\.\d+\.\d+)_x64-setup\.exe", re.IGNORECASE)
@@ -172,12 +173,15 @@ class Core:
     def select(self, group, node):
         self.call("PUT", "/proxies/" + quote(group, safe=""), {"name": node})
 
-    def delay(self, node, address):
+    def delay(self, node, address, *, provider=None):
+        escaped = quote(node, safe="")
+        route = f"/providers/proxies/{provider}/{escaped}" if provider else f"/proxies/{escaped}"
+        action = "healthcheck" if provider else "delay"
         params = urlencode({"url": address, "timeout": 4500, "expected": "200-299"})
-        delay = self.call("GET", f"/proxies/{quote(node, safe='')}/delay?{params}", timeout=6)["delay"]
+        delay = self.call("GET", f"{route}/{action}?{params}", timeout=6)["delay"]
         # Mihomo can return a positive API delay even when the response status did
         # not match expected. Verify the per-URL history from that same request.
-        state = self.proxy_info(node).get("extra", {}).get(address, {})
+        state = self.call("GET", route).get("extra", {}).get(address, {})
         if not state.get("alive") or not state.get("history") or state["history"][-1].get("delay") != delay:
             raise VPNError("测试地址未返回 HTTP 2xx")
         return delay
@@ -410,21 +414,22 @@ def proxy_bypass(previous, direct):
     return ";".join(dict((entry.casefold(), entry) for entry in entries).values())
 
 
-def active_config(profiles, doc, settings, mixed, probe, token, *, geo, direct):
-    routing = []
-    proxies, groups = {}, []
-    for p in profiles:
-        for n in p.nodes.values():
-            proxies[n.key] = n.config
-        for idx, (name, nodes) in enumerate(p.groups.items()):
-            if nodes:
-                key = f"vx-g-{p.vendor.id}-{idx}"
-                groups.append({"name": key, "type": "select", "proxies": [n.key for n in nodes]})
-                routing.append((p.vendor.id, name, key))
-    if not routing:
+def active_config(profiles, doc, settings, mixed, probe, token, *, geo, direct, use_providers=False):
+    if not any(nodes for p in profiles for nodes in p.groups.values()):
         raise VPNError("没有包含节点的代理组")
-    group_keys = [key for _, _, key in routing]
-    groups += [{"name": ACTIVE, "type": "select", "proxies": group_keys},
+    group_keys, proxies, groups = {}, {}, []
+    if use_providers:
+        selector = {"use": list(NODE_PROVIDERS)}
+    else:
+        for p in profiles:
+            proxies.update((n.key, n.config) for n in p.nodes.values())
+            for idx, (name, nodes) in enumerate(p.groups.items()):
+                if nodes:
+                    key = f"vx-g-{p.vendor.id}-{idx}"
+                    group_keys[(p.vendor.id, name)] = key
+                    groups.append({"name": key, "type": "select", "proxies": [n.key for n in nodes]})
+        selector = {"proxies": list(group_keys.values())}
+    groups += [{"name": ACTIVE, "type": "select", **selector},
                {"name": HIDDEN, "type": "select", "proxies": [ACTIVE], "hidden": True}]
     check_host = urlsplit(url(settings["check"])).hostname
     try:
@@ -460,13 +465,18 @@ def active_config(profiles, doc, settings, mixed, probe, token, *, geo, direct):
                 "direct-nameserver": ["system"],
                 "nameserver": ["223.5.5.5", "1.1.1.1"]},
         "listeners": [_listener("vx-probe", probe, ACTIVE, token)],
-        "proxies": list(proxies.values()), "proxy-groups": groups,
+        "proxy-groups": groups,
         "rules": [check_rule, *direct_rules, f"MATCH,{ACTIVE}"],
     }
+    if use_providers:
+        config["proxy-providers"] = {name: {"type": "file", "path": f"./{name}.json"}
+                                     for name in NODE_PROVIDERS}
+    else:
+        config["proxies"] = list(proxies.values())
     for k in ("external-controller", "external-controller-pipe", "secret", "external-controller-cors"):
         if k in doc:
             config[k] = doc[k]
-    return config, {(v, n): k for v, n, k in routing}
+    return config, group_keys
 
 
 class Ownership:
@@ -478,6 +488,8 @@ class Ownership:
         self.group_keys = {}
         self.session_id = None
         self.headless = None
+        self.latest_provider = None
+        self.selection = None
 
     def stop_headless(self):
         if self.headless:
@@ -522,7 +534,15 @@ class Ownership:
             self.log("未找到完整国内分流数据；请检查发布包的 clash/resources 目录")
         direct = direct_hosts(settings.get("direct_hosts", ""))
         config, self.group_keys = active_config(profiles, doc, settings, mixed, probe, token,
-                                              geo=geo, direct=direct)
+                                              geo=geo, direct=direct, use_providers=bool(self.headless))
+        self.latest_provider = None
+        self.selection = None
+        if self.headless:
+            primary, secondary = NODE_PROVIDERS
+            atomic(geo_home / f"{primary}.json", self.provider_data(profiles, primary)[0])
+            # Mihomo requires each named provider to start with at least one entry.
+            atomic(geo_home / f"{secondary}.json", b'{"proxies":[{"name":"vx-unused","type":"direct"}]}')
+            self.latest_provider = primary
         self.session_id = "vx-session-" + secrets.token_hex(12)
         config["proxy-groups"].append({"name": self.session_id, "type": "select",
                                        "hidden": True, "proxies": [ACTIVE]})
@@ -546,15 +566,64 @@ class Ownership:
         self.mode = settings["mode"]
         self.log("已载入 VPN-X 配置，等待选定节点后验证网络")
 
+    @staticmethod
+    def provider_node(provider, key):
+        return key if provider == NODE_PROVIDERS[0] else f"{key}-b"
+
+    def provider_data(self, profiles, provider):
+        nodes = {self.provider_node(provider, n.key): n.config for p in profiles for n in p.nodes.values()}
+        return json.dumps({"proxies": [dict(config, name=name) for name, config in nodes.items()]},
+                          ensure_ascii=False).encode(), nodes.keys()
+
+    def refresh_nodes(self, profiles, current):
+        # Update the other provider so the active outbound object and its connection pools stay live.
+        active, selected_key = self.selection
+        self.core.proxy_info(self.session_id)
+        self.verify_exit(self.provider_node(active, current.node.key))
+        if selected_key != current.node.key:
+            raise VPNError("当前出口已在外部切换")
+        primary, secondary = NODE_PROVIDERS
+        provider = secondary if active == primary else primary
+        path = Path(self.headless.root.name) / f"{provider}.json"
+        route = f"/providers/proxies/{provider}"
+        data, names = self.provider_data(profiles, provider)
+        previous = path.read_bytes()
+        if previous != data:
+            atomic(path, data)
+            try:
+                self.core.call("PUT", route, timeout=15)
+                loaded = self.core.call("GET", route)["proxies"]
+                if {p["name"] for p in loaded} != names:
+                    raise VPNError("内核未完整载入备用节点")
+            except (VPNError, KeyError, TypeError):
+                atomic(path, previous)
+                self.core.call("PUT", route, timeout=15)
+                raise VPNError("内核未能载入新节点，已恢复原节点列表") from None
+        self.latest_provider = provider
+
+    def verify_exit(self, name):
+        if (self.core.proxy_info(ACTIVE).get("now") != name
+                or (self.mode == "global" and self.core.proxy_info("GLOBAL").get("now") != ACTIVE)):
+            raise VPNError("当前出口已在外部切换，请重新启动 VPN-X 会话")
+
+    def select_node(self, candidate):
+        provider = self.latest_provider
+        if not self.selection or self.selection[1] != candidate.node.key:
+            self.core.select(ACTIVE, self.provider_node(provider, candidate.node.key))
+            self.selection = provider, candidate.node.key
+
     def choose(self, candidate):
         if not self.core or not self.session_id:
             raise VPNError("VPN-X 会话尚未启动")
         core = self.core
         if self.session_id not in core.proxies():
             raise VPNError("Clash Verge 已在外部切换配置，请重新启动 VPN-X 会话")
-        group = self.group_keys[(candidate.vendor.id, candidate.group)]
-        core.select(group, candidate.node.key)
-        core.select(ACTIVE, group)
+        if self.latest_provider:
+            self.select_node(candidate)
+        else:
+            group = self.group_keys[(candidate.vendor.id, candidate.group)]
+            core.select(group, candidate.node.key)
+            core.select(ACTIVE, group)
         if self.mode == "global":
             core.select("GLOBAL", ACTIVE)
 
@@ -562,6 +631,11 @@ class Ownership:
         if not self.core:
             raise VPNError("VPN-X 会话尚未启动")
         self.core.proxy_info(self.session_id or "")
+        if self.latest_provider:
+            provider = self.latest_provider
+            if self.selection and self.selection[1] == candidate.node.key:
+                provider = self.selection[0]
+            return self.core.delay(self.provider_node(provider, candidate.node.key), address, provider=provider)
         group = self.group_keys.get((candidate.vendor.id, candidate.group))
         if not group or candidate.node.key not in self.core.proxy_info(group).get("all", []):
             raise VPNError("此节点尚未载入，重新启动代理后可使用")
@@ -573,6 +647,10 @@ class Ownership:
         if not self.core:
             raise VPNError("VPN-X 会话尚未启动")
         self.core.proxy_info(self.session_id or "")
+        if self.latest_provider:
+            self.verify_exit(self.provider_node(self.selection[0], current.node.key))
+            self.select_node(candidate)
+            return
         old_group = self.group_keys.get((current.vendor.id, current.group))
         group = self.group_keys.get((candidate.vendor.id, candidate.group))
         if not old_group or not group:
@@ -630,6 +708,7 @@ class Ownership:
         self.journal.unlink()
         self.core = self.probe = self.session_id = None
         self.group_keys = {}
+        self.latest_provider = self.selection = None
         self.log("已关闭 VPN-X 代理并恢复 Windows 代理设置")
 
 
