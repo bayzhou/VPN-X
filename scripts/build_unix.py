@@ -27,8 +27,8 @@ def verify_universal2(path):
     subprocess.run(["/usr/bin/lipo", str(path), "-verify_arch", "arm64", "x86_64"], check=True)
 
 
-def freeze(work, public_key, *, onedir=False, universal2=False):
-    """Keep both PyInstaller builds independent of personal resources."""
+def freeze(work, public_key, *, universal2=False):
+    """Build one clean Mac application bundle or Linux executable."""
     work.mkdir(exist_ok=True)
     dist = work / "dist"
     package = ROOT / "src" / "vpnx"
@@ -45,7 +45,8 @@ def freeze(work, public_key, *, onedir=False, universal2=False):
         shutil.copy2(core, staged)
         core = staged
     args = [
-        sys.executable, "-m", "PyInstaller", "--onedir" if onedir else "--onefile", "--windowed", "--noupx",
+        sys.executable, "-m", "PyInstaller", "--onedir" if sys.platform == "darwin" else "--onefile",
+        "--windowed", "--noupx",
         "--name", APP_NAME, "--paths", str(ROOT / "src"), "--specpath", str(work), "--distpath", str(dist),
         "--workpath", str(work / "objects"), "--add-binary", f"{core}:clash",
     ]
@@ -78,24 +79,36 @@ def prepare_mac_bundle(bundle):
     metadata = plistlib.loads(info.read_bytes())
     metadata.update(CFBundleVersion=APP_VERSION, CFBundleShortVersionString=APP_VERSION)
     info.write_bytes(plistlib.dumps(metadata))
-    # Changing Info.plist invalidates PyInstaller's ad-hoc signature.
+    sign_mac_bundle(bundle)
+
+
+def sign_mac_bundle(bundle):
+    # Changes to Info.plist or personal resources invalidate the previous signature.
     subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(bundle)], check=True)
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
 
 
-def write_mac_archive(root, archive):
+def add_mac_tree(bundle, root, *, update=False):
     """Store the app's framework and resource links as Unix symlinks."""
-    with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=4) as bundle:
+    root = root.resolve()
+    if not update:
         bundle.write(root, root.name)
-        for path in root.rglob("*"):
-            name = path.relative_to(root.parent).as_posix()
-            if path.is_symlink():
-                link = ZipInfo(name)
-                link.create_system = 3  # Unix file mode in the high 16 bits.
-                link.external_attr = path.lstat().st_mode << 16
-                bundle.writestr(link, os.fsencode(os.readlink(path)))
-            else:
-                bundle.write(path, name)
+    for path in root.rglob("*"):
+        name = path.relative_to(root.parent).as_posix()
+        if update:
+            if path.name.casefold() in (SOURCE_FILENAME, MAC_CACHE_KEY_FILENAME):
+                raise VPNError("macOS 更新包不能包含个人目录来源或缓存密钥")
+            name = f"{APP_NAME}/{name}"
+        if path.is_symlink():
+            target = os.readlink(path)
+            if os.path.isabs(target) or not path.resolve().is_relative_to(root):
+                raise VPNError(f"分发包中存在指向包外的链接：{name}")
+            link = ZipInfo(name)
+            link.create_system = 3  # Unix file mode in the high 16 bits.
+            link.external_attr = path.lstat().st_mode << 16
+            bundle.writestr(link, os.fsencode(target))
+        else:
+            bundle.write(path, name)
 
 
 def check_runtime(executable, public_key=None):
@@ -109,10 +122,13 @@ def check_runtime(executable, public_key=None):
                         public_key.read_bytes().hex()], cwd=executable.parent, env=env, check=True, timeout=90)
 
 
-def write_update(executable, archive, *, universal2=False):
+def write_update(payload, archive, *, universal2=False):
     target = {"platform": sys.platform, "arch": "universal2" if universal2 else ARCH, "version": APP_VERSION}
     with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=4) as bundle:
-        bundle.write(executable, f"{APP_NAME}/{APP_NAME}")
+        if sys.platform == "darwin":
+            add_mac_tree(bundle, payload, update=True)
+        else:
+            bundle.write(payload, f"{APP_NAME}/{APP_NAME}")
         bundle.writestr(f"{APP_NAME}/target.json", json.dumps(target) + "\n")
     with ZipFile(archive) as bundle:
         if bundle.testzip() is not None:
@@ -130,7 +146,7 @@ def build(output_dir=None, catalog_source=None, public_key=None, *, embed_catalo
         raise VPNError("内置目录来源仅用于 macOS 专用包，不能同时指定外置来源")
     source_path = embed_catalog_source or catalog_source
     source = CatalogSource.load(source_path) if source_path else None
-    if catalog_source and source.update_url and not public_key:
+    if source and source.update_url and not public_key:
         raise VPNError("指定了更新链接，请同时提供 --update-public-key")
     edition = "personal" if embed_catalog_source else ("unmasked" if source else "masked")
     output = (output_dir or ROOT / "dist" / f"V{APP_VERSION}" / platform_name / edition).resolve()
@@ -140,42 +156,42 @@ def build(output_dir=None, catalog_source=None, public_key=None, *, embed_catalo
 
     with TemporaryDirectory(prefix=".vpnx-build-", dir=output) as temporary:
         work = Path(temporary)
-        standalone = freeze(work / "standalone", public_key, universal2=universal2) / APP_NAME
-        if universal2:
-            verify_universal2(standalone)
-        check_runtime(standalone, public_key)
+        dist = freeze(work / "application", public_key, universal2=universal2)
         update = work / f"{prefix}-Update.zip"
-        write_update(standalone, update, universal2=universal2)
 
         # Package a clean folder, never the workspace or an existing output directory.
         package = work / "package" / APP_NAME
         package.mkdir(parents=True)
         if sys.platform == "darwin":
-            # The installed app must receive Dock events directly, without a
-            # one-file bootloader parent. The updater still needs a single file.
-            dist = freeze(work / "application", public_key, onedir=True, universal2=universal2)
             bundle = dist / f"{APP_NAME}.app"
+            executable = bundle / "Contents" / "MacOS" / APP_NAME
             if universal2:
-                verify_universal2(bundle / "Contents" / "MacOS" / APP_NAME)
+                verify_universal2(executable)
                 verify_universal2(bundle / "Contents" / "Frameworks" / "clash" / "mihomo")
+            prepare_mac_bundle(bundle)
+            check_runtime(executable, public_key)
+            # Archive the signed, generic app before writing any personal files.
+            write_update(bundle, update, universal2=universal2)
             if embed_catalog_source:
-                # Keep the personal source inside the signed app only. The update
-                # executable has already been archived without user data.
                 bundle.chmod(0o700)
                 resources = bundle / "Contents" / "Resources"
                 source.save(resources / SOURCE_FILENAME)
                 atomic(resources / MAC_CACHE_KEY_FILENAME, secrets.token_bytes(32))
-            prepare_mac_bundle(bundle)
-            check_runtime(bundle / "Contents" / "MacOS" / APP_NAME, public_key)
+                sign_mac_bundle(bundle)
+                check_runtime(executable, public_key)
             bundle.rename(package / bundle.name)
         else:
+            standalone = dist / APP_NAME
+            check_runtime(standalone, public_key)
+            write_update(standalone, update)
             standalone.rename(package / APP_NAME)
         if catalog_source:
             source.save(package / SOURCE_FILENAME)
         if sys.platform == "darwin":
             # A Mac ZIP opens directly to the app unless a legacy sidecar is requested.
             archive = work / f"{prefix}.zip"
-            write_mac_archive(package if catalog_source else package / f"{APP_NAME}.app", archive)
+            with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=4) as installer:
+                add_mac_tree(installer, package if catalog_source else package / f"{APP_NAME}.app")
         else:
             archive = Path(shutil.make_archive(str(work / prefix), "gztar", package.parent, package.name))
         if embed_catalog_source:
@@ -185,7 +201,7 @@ def build(output_dir=None, catalog_source=None, public_key=None, *, embed_catalo
         for artifact in artifacts:
             destination = output / artifact.name
             if artifact.is_dir() and destination.exists():
-                # macOS cannot atomically replace a nonempty app directory.
+                # Keep the previous build until the new output is in place.
                 if destination.is_symlink() or not (destination / "Contents" / "MacOS" / APP_NAME).is_file():
                     raise VPNError("目标位置已有其他文件，请为 VPN-X.app 选择单独的输出目录")
                 previous = work / "previous.app"

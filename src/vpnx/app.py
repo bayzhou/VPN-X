@@ -1613,7 +1613,7 @@ def run_window(app, data_dir, *, check_startup=False, install_root=None, health=
             window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
             QTimer.singleShot(0, lambda: app.exit(0))
         elif health:
-            QTimer.singleShot(0, lambda: atomic(health, b"ready"))
+            QTimer.singleShot(750 if MACOS else 0, lambda: atomic(health, b"ready"))
         elif update_failure:
             if not WINDOWS:
                 window.next_update = time.time() + 86400
@@ -1631,8 +1631,13 @@ def run_window(app, data_dir, *, check_startup=False, install_root=None, health=
         if MACOS and not check_startup:
             window.setup_mac_menus(app)
         if install_root and not check_startup:
-            Thread(target=updates.maintain_installation, args=(install_root, APP_VERSION, window.events.line),
-                   daemon=True).start()
+            maintenance = Thread(target=updates.maintain_installation,
+                                 args=(install_root, APP_VERSION, window.events.line), daemon=True)
+            if MACOS:
+                # Let the main window start before retiring a previous installation.
+                QTimer.singleShot(1500, maintenance.start)
+            else:
+                maintenance.start()
         return app.exec()
     finally:
         lock.unlock()
@@ -1640,13 +1645,8 @@ def run_window(app, data_dir, *, check_startup=False, install_root=None, health=
 
 def main():
     args = sys.argv[1:]
-    if not WINDOWS:
-        if args[:1] == ["--check-update"]:
-            return updates.check_update_identity(args[1:])
-        if args not in (["--check-startup"], ["--check-clash"]):
-            forwarded = updates.forward_installed(args)
-            if forwarded is not None:
-                return forwarded
+    if not WINDOWS and args[:1] == ["--check-update"]:
+        return updates.check_update_identity(args[1:])
     root = updates.installed_root()
     if len(args) == 2 and args[0] == "--apply-update" and root and args[1].isdigit():
         def notify_failure(detail):

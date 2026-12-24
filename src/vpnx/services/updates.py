@@ -166,13 +166,6 @@ def check_update_identity(args):
         return 1
 
 
-def forward_installed(args):
-    if sys.platform == "darwin" and getattr(sys, "frozen", False):
-        from vpnx.services.unix_updates import forward_mac
-        return forward_mac(USER_DATA, args)
-    return None
-
-
 def package_matches(path, manifest):
     try:
         if path.stat().st_size != manifest.size:
@@ -259,7 +252,11 @@ def check(root, address, progress, cancelled=lambda: None):
         item = verify_manifest(raw, key)
         if version(item.version) <= version(APP_VERSION):
             return None
-        if sys.platform == "linux":
+        if sys.platform == "darwin":
+            from vpnx.services import mac_updates
+            stage = "检查安装目录"
+            mac_updates.installed_bundle(APP_VERSION, key)
+        elif sys.platform == "linux":
             stage = "检查安装目录"
             if not os.access(Path(sys.executable).resolve().parent, os.W_OK):
                 raise VPNError("安装目录只读，请将应用移到可写目录后再更新")
@@ -453,6 +450,9 @@ def remove_installed_package(root, release, log):
     except FileNotFoundError:
         return
     try:
+        info = manifest.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+            return
         raw = manifest.read_bytes()
     except FileNotFoundError:
         try:
@@ -476,7 +476,8 @@ def remove_installed_package(root, release, log):
 def maintain_installation(root, release, log):
     """Wait for the update commit, then maintain the installed version in the background."""
     deadline = time.monotonic() + 30
-    synced = versions_cleaned = not WINDOWS
+    synced = not WINDOWS
+    versions_cleaned = not WINDOWS and sys.platform != "darwin"
     package_cleaned = False
     while True:
         try:
@@ -491,7 +492,17 @@ def maintain_installation(root, release, log):
                     else:
                         synced = True
                 if not versions_cleaned:
-                    versions_cleaned = remove_old_versions(root, release, log)
+                    if sys.platform == "darwin":
+                        from vpnx.services import mac_updates
+                        try:
+                            key = trust_key()
+                        except VPNError:
+                            # Masked installations do not own a private update channel.
+                            return
+                        mac_updates.maintain(root, release, key)
+                        versions_cleaned = True
+                    else:
+                        versions_cleaned = remove_old_versions(root, release, log)
                 if not package_cleaned:
                     remove_installed_package(root, release, log)
                     package_cleaned = True

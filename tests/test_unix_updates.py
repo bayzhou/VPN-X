@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import plistlib
 import stat
 import subprocess
 import sys
@@ -15,7 +16,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from scripts.sign_update import signed_manifest
 from vpnx.app_info import APP_VERSION
-from vpnx.core.catalog import VPNError
+from vpnx.core.catalog import CatalogSource, SOURCE_FILENAME, VPNError
+from vpnx.platform_paths import MAC_CACHE_KEY_FILENAME
 from vpnx.services import unix_updates, updates
 
 
@@ -63,13 +65,28 @@ class UnixUpdateTests(unittest.TestCase):
         child.poll.return_value = None
         return child
 
+    @staticmethod
+    def mac_info(version):
+        return plistlib.dumps(dict(CFBundleExecutable="VPN-X", CFBundleIdentifier="com.bayzhou.vpnx",
+                                   CFBundleVersion=version, CFBundleShortVersionString=version))
+
     def package(self):
         with ZipFile(self.archive, "w") as bundle:
-            bundle.writestr(unix_updates.EXECUTABLE, b"next")
+            if self.target["platform"] == "darwin":
+                contents = "VPN-X/VPN-X.app/Contents/"
+                files = {"MacOS/VPN-X": b"next", "Info.plist": self.mac_info(self.target["version"]),
+                         "Resources/update-public-key.bin": self.public}
+                for name, data in files.items():
+                    entry = ZipInfo(contents + name)
+                    entry.create_system = 3
+                    entry.external_attr = (stat.S_IFREG | (0o755 if name == "MacOS/VPN-X" else 0o644)) << 16
+                    bundle.writestr(entry, data)
+            else:
+                bundle.writestr(unix_updates.EXECUTABLE, b"next")
             bundle.writestr(unix_updates.TARGET, json.dumps(self.target))
         self.manifest.write_bytes(signed_manifest(self.key, self.archive, self.address, "99.1"))
 
-    def test_download_and_validate_for_actual_platform(self):
+    def download_package(self):
         self.package()
         source = self.archive.read_bytes()
         signed = self.manifest.read_bytes()
@@ -84,7 +101,10 @@ class UnixUpdateTests(unittest.TestCase):
             for _ in range(2):
                 self.assertEqual(updates.check(self.root, manifest_url, Mock()).version, "99.1")
             self.assertEqual(request.call_count, 3)
-        tampered = dict(json.loads(signed), arch="arm64")
+
+    def test_download_and_validate_for_actual_platform(self):
+        self.download_package()
+        tampered = dict(json.loads(self.manifest.read_bytes()), arch="arm64")
         with self.assertRaises(VPNError):
             updates.verify_manifest(json.dumps(tampered), self.public)
         self.target["arch"] = "arm64"
@@ -186,22 +206,69 @@ class UnixUpdateTests(unittest.TestCase):
         self.assertEqual(self.selfcheck.call_count, 1)
         self.assertEqual(self.old.read_bytes(), b"previous")
 
-    def test_mac_forwards_only_to_a_verified_newer_runtime(self):
-        self.target["platform"] = "darwin"
-        with patch.object(sys, "platform", "darwin"), patch.object(os, "execve") as forward:
-            self.package()
-            self.assertEqual(updates.apply_pending(self.root, 1234, self.notify), 0)
-            self.assertEqual(self.old.read_bytes(), b"previous")
-            target = self.root / "runtime" / "VPN-X-99.1"
-            self.assertEqual(target.read_bytes(), b"next")
-            self.assertFalse(list(self.cache.iterdir()))
-            updates.forward_installed([])
-            self.assertEqual(forward.call_args.args[0], target)
-            self.assertEqual(forward.call_args.args[2]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
-            forward.reset_mock()
-            updates.forward_installed(["--check-startup"])
-            with patch.object(updates, "APP_VERSION", "99.1"), patch.object(unix_updates, "APP_VERSION", "99.1"):
-                updates.forward_installed([])
-            target.write_bytes(b"changed")
-            updates.forward_installed([])
-            forward.assert_not_called()
+    def prepare_mac(self):
+        if os.name != "posix":
+            self.skipTest("macOS bundle staging requires Unix ownership and mode bits")
+        from vpnx.services import mac_updates
+
+        self.target.update(platform="darwin", arch="universal2")
+        self.contents = self.root / "Applications/VPN-X.app/Contents"
+        self.old = self.contents / "MacOS/VPN-X"
+        self.old.parent.mkdir(parents=True)
+        self.old.write_bytes(b"previous")
+        self.old.chmod(0o755)
+        (self.contents / "Info.plist").write_bytes(self.mac_info(APP_VERSION))
+        resources = self.contents / "Resources"
+        resources.mkdir()
+        (resources / "update-public-key.bin").write_bytes(self.public)
+        (resources / "previous.dat").write_bytes(b"obsolete")
+        CatalogSource("https://example.invalid/data.vxp", "test-catalog-key").save(resources / SOURCE_FILENAME)
+        (resources / MAC_CACHE_KEY_FILENAME).write_bytes(os.urandom(32))
+        (self.root / "settings.json").write_bytes(b'{"mode":"rule"}')
+        self.preserved = {path: path.read_bytes() for path in (
+            resources / SOURCE_FILENAME, resources / MAC_CACHE_KEY_FILENAME, self.root / "settings.json")}
+
+        def exchange(app, candidate):
+            self.assertEqual(app, self.contents.parent)
+            backup = app.rename(self.root / "saved.app")
+            candidate.rename(app)
+            backup.rename(candidate)
+
+        self.enterContext(patch.object(sys, "platform", "darwin"))
+        self.enterContext(patch.object(sys, "executable", str(self.old)))
+        self.enterContext(patch.object(mac_updates, "exchange", side_effect=exchange))
+        self.codesign = self.enterContext(patch.object(mac_updates, "codesign"))
+        self.download_package()
+
+    def assert_mac_installed(self, version, binary):
+        self.assertEqual(self.old.read_bytes(), binary)
+        info = plistlib.loads((self.contents / "Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleVersion"], version)
+        self.assertEqual((self.contents / "Resources/previous.dat").exists(), version == APP_VERSION)
+        for path, data in self.preserved.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(Path(self.launch.call_args.args[0][0]), self.old)
+        self.notify.assert_not_called()
+
+    def test_mac_full_bundle_update_preserves_personal_resources_and_settings(self):
+        self.prepare_mac()
+        self.assertEqual(updates.apply_pending(self.root, 1234, self.notify), 0)
+        self.assert_mac_installed("99.1", b"next")
+        for name in (SOURCE_FILENAME, MAC_CACHE_KEY_FILENAME):
+            self.assertEqual(stat.S_IMODE((self.contents / "Resources" / name).stat().st_mode), 0o600)
+        self.assertTrue(any(call.kwargs.get("sign") for call in self.codesign.call_args_list))
+        self.assertEqual([c.args[0][1] for c in self.selfcheck.call_args_list],
+                         ["--check-update", "--check-startup", "--check-clash"])
+        self.assertFalse(list(self.cache.iterdir()))
+
+    def test_mac_early_exit_rolls_back_entire_bundle_and_keeps_download(self):
+        self.prepare_mac()
+        failed = Mock()
+        failed.poll.return_value = 1
+        self.launch.side_effect = [failed, Mock()]
+        self.assertEqual(updates.apply_pending(self.root, 1234, self.notify), 1)
+        self.assertEqual([c.args[0][1] for c in self.launch.call_args_list],
+                         ["--update-health", "--update-failed"])
+        self.assert_mac_installed(APP_VERSION, b"previous")
+        self.assertTrue(self.archive.is_file())
+        self.assertTrue(self.manifest.is_file())

@@ -49,6 +49,9 @@ class UnixBuildTests(unittest.TestCase):
             self.signed_sources.append(CatalogSource.load(source) if source.is_file() else None)
             key = source.with_name(MAC_CACHE_KEY_FILENAME)
             self.signed_keys.append(key.read_bytes() if key.is_file() else None)
+            signature = Path(args[-1]) / "Contents" / "_CodeSignature" / "CodeResources"
+            signature.parent.mkdir(exist_ok=True)
+            signature.write_bytes(b"personal" if source.is_file() else b"clean")
         if "PyInstaller" not in args:
             return
         self.assertEqual(args[args.index("--paths") + 1], str(self.root / "src"))
@@ -68,21 +71,53 @@ class UnixBuildTests(unittest.TestCase):
             contents = dist / "VPN-X.app" / "Contents"
             (contents / "MacOS").mkdir(parents=True)
             (contents / "Resources").mkdir()
+            for arg in args:
+                if arg.endswith(f"{build_unix.PUBLIC_KEY}:."):
+                    (contents / "Resources" / build_unix.PUBLIC_KEY).write_bytes(Path(arg[:-2]).read_bytes())
             (contents / "Info.plist").write_bytes(plistlib.dumps({}))
             (contents / "MacOS" / "VPN-X").write_bytes(b"bundle")
+            (contents / "MacOS" / "VPN-X").chmod(0o755)
             if os.name == "posix":
                 (contents / "Frameworks" / "clash").mkdir(parents=True)
                 (contents / "Frameworks" / "clash" / "mihomo").write_bytes(b"core")
                 (contents / "Resources" / "clash").symlink_to("../Frameworks/clash", target_is_directory=True)
                 (contents / "Resources" / "mihomo").symlink_to("../Frameworks/clash/mihomo")
 
-    def check_update(self, platform, arch="arm64"):
+    def check_update(self, platform, arch="arm64", public_key=None):
         update = self.output / f"{RELEASE_NAME}-{platform}-{arch}-Update.zip"
         with ZipFile(update) as bundle:
-            self.assertCountEqual(bundle.namelist(), ["VPN-X/VPN-X", "VPN-X/target.json"])
-            self.assertEqual(bundle.read("VPN-X/VPN-X"), b"standalone")
             self.assertEqual(json.loads(bundle.read("VPN-X/target.json")),
                              {"version": APP_VERSION, "platform": platform, "arch": arch})
+            if platform == "linux":
+                self.assertCountEqual(bundle.namelist(), ["VPN-X/VPN-X", "VPN-X/target.json"])
+                self.assertEqual(bundle.read("VPN-X/VPN-X"), b"standalone")
+                return
+            contents = "VPN-X/VPN-X.app/Contents"
+            for name in bundle.namelist():
+                self.assertTrue(name == "VPN-X/target.json" or name.startswith(contents + "/"))
+                self.assertNotIn(Path(name).name, (SOURCE_FILENAME, MAC_CACHE_KEY_FILENAME))
+            self.assertEqual(bundle.read(f"{contents}/MacOS/VPN-X"), b"bundle")
+            self.assertEqual(bundle.read(f"{contents}/_CodeSignature/CodeResources"), b"clean")
+            info = plistlib.loads(bundle.read(f"{contents}/Info.plist"))
+            self.assertEqual(info["CFBundleVersion"], APP_VERSION)
+            self.assertEqual(info["CFBundleShortVersionString"], APP_VERSION)
+            key = f"{contents}/Resources/{build_unix.PUBLIC_KEY}"
+            if public_key:
+                self.assertEqual(bundle.read(key), public_key.read_bytes())
+            else:
+                self.assertNotIn(key, bundle.namelist())
+            if os.name == "posix":
+                self.assertTrue(bundle.getinfo(f"{contents}/MacOS/VPN-X").external_attr >> 16 & 0o111)
+                self.assertEqual(bundle.read(f"{contents}/Frameworks/clash/mihomo"), b"core")
+                self.check_mac_links(bundle, contents)
+
+    def check_mac_links(self, bundle, contents):
+        resources = f"{contents}/Resources"
+        for name, target in (("clash", b"../Frameworks/clash"), ("mihomo", b"../Frameworks/clash/mihomo")):
+            info = bundle.getinfo(f"{resources}/{name}")
+            self.assertTrue(stat.S_ISLNK(info.external_attr >> 16))
+            self.assertEqual(bundle.read(info), target)
+        self.assertNotIn(f"{resources}/clash/mihomo", bundle.namelist())
 
     def test_prepare_stages_native_core_and_data_at_repo_root(self):
         def download(url, target, digest):
@@ -151,14 +186,14 @@ class UnixBuildTests(unittest.TestCase):
         with patch.object(build_unix.sys, "platform", "darwin"):
             build_unix.build(self.output, public_key=public_key, universal2=True)
         commands = [call.args[0] for call in self.run.call_args_list if "PyInstaller" in call.args[0]]
-        self.assertEqual(len(commands), 2)
+        self.assertEqual(len(commands), 1)
         for command in commands:
             self.assertEqual(command[command.index("--target-arch") + 1], "universal2")
         checks = [call.args[0] for call in self.run.call_args_list if "--check-update" in call.args[0]]
-        self.assertEqual([check[4] for check in checks], ["arm64", "arm64"])
+        self.assertEqual([check[4] for check in checks], ["arm64"])
         self.assertTrue((self.output / f"{RELEASE_NAME}-darwin-universal2.zip").is_file())
         self.assertEqual((self.root / "clash/mihomo").read_bytes(), b"test input")
-        self.check_update("darwin", "universal2")
+        self.check_update("darwin", "universal2", public_key)
 
     def test_masked_linux_build_collects_only_explicit_files(self):
         build_unix.build(self.output)
@@ -188,18 +223,16 @@ class UnixBuildTests(unittest.TestCase):
         with patch.object(build_unix.sys, "platform", "darwin"):
             build_unix.build(self.output)
         commands = [call.args[0] for call in self.run.call_args_list if "PyInstaller" in call.args[0]]
-        self.assertEqual(len(commands), 2)
-        self.assertIn("--onefile", commands[0])
-        self.assertIn("--onedir", commands[1])
-        for option in ("--workpath", "--distpath", "--specpath"):
-            self.assertEqual(len({cmd[cmd.index(option) + 1] for cmd in commands}), 2)
-        for command in commands:
-            self.assertIn("--windowed", command)
-            self.assertNotIn("--target-arch", command)
-            self.assertEqual(command[command.index("--exclude-module") + 1], "keyring")
-            self.assertEqual(command[command.index("--icon") + 1], str(self.assets / "macos/AppIcon.icns"))
+        self.assertEqual(len(commands), 1)
+        command = commands[0]
+        self.assertNotIn("--onefile", command)
+        self.assertIn("--onedir", command)
+        self.assertIn("--windowed", command)
+        self.assertNotIn("--target-arch", command)
+        self.assertEqual(command[command.index("--exclude-module") + 1], "keyring")
+        self.assertEqual(command[command.index("--icon") + 1], str(self.assets / "macos/AppIcon.icns"))
         checks = [call.args[0] for call in self.run.call_args_list if call.args[0][-1].startswith("--check-")]
-        self.assertEqual([cmd[-1] for cmd in checks], ["--check-startup", "--check-clash"] * 2)
+        self.assertEqual([cmd[-1] for cmd in checks], ["--check-startup", "--check-clash"])
         self.assertEqual(Path(checks[-1][0]).parts[-4:], ("VPN-X.app", "Contents", "MacOS", "VPN-X"))
         self.assertFalse((self.output / SOURCE_FILENAME).exists())
         self.assertEqual(self.signed_keys, [None])
@@ -209,31 +242,56 @@ class UnixBuildTests(unittest.TestCase):
             self.assertFalse(any(SOURCE_FILENAME in name for name in bundle.namelist()))
             self.assertFalse(any(MAC_CACHE_KEY_FILENAME in name for name in bundle.namelist()))
             if os.name == "posix":
-                resources = "VPN-X.app/Contents/Resources"
-                for name, target in (("clash", b"../Frameworks/clash"), ("mihomo", b"../Frameworks/clash/mihomo")):
-                    info = bundle.getinfo(f"{resources}/{name}")
-                    self.assertTrue(stat.S_ISLNK(info.external_attr >> 16))
-                    self.assertEqual(bundle.read(info), target)
-                self.assertNotIn(f"{resources}/clash/mihomo", bundle.namelist())
+                self.check_mac_links(bundle, "VPN-X.app/Contents")
         self.check_update("darwin")
+
+    def test_mac_update_rejects_preexisting_personal_files(self):
+        app = self.root / "VPN-X.app"
+        resources = app / "Contents" / "Resources"
+        resources.mkdir(parents=True)
+        for filename in (SOURCE_FILENAME, MAC_CACHE_KEY_FILENAME):
+            with self.subTest(filename=filename), patch.object(build_unix.sys, "platform", "darwin"):
+                private = resources / filename
+                private.write_bytes(b"private")
+                with self.assertRaisesRegex(VPNError, "个人"):
+                    build_unix.write_update(app, self.root / "update.zip")
+                private.unlink()
+
+    @unittest.skipUnless(os.name == "posix", "Unix symlinks")
+    def test_mac_update_rejects_absolute_and_escaping_links(self):
+        app = self.root / "VPN-X.app"
+        resources = app / "Contents" / "Resources"
+        resources.mkdir(parents=True)
+        for target in (str(resources), "../../../outside"):
+            with self.subTest(target=target), patch.object(build_unix.sys, "platform", "darwin"):
+                link = resources / "invalid"
+                link.symlink_to(target)
+                with self.assertRaisesRegex(VPNError, "链接"):
+                    build_unix.write_update(app, self.root / "update.zip")
+                link.unlink()
 
     def test_mac_embedded_source_is_signed_with_app_and_excluded_from_update(self):
         source = CatalogSource(self.source.url, self.source.key, "https://example.com/update.json")
         path = self.root / SOURCE_FILENAME
         source.save(path)
+        public_key = self.root / "public.bin"
+        public_key.write_bytes(bytes(32))
         with patch.object(build_unix.sys, "platform", "darwin"):
-            build_unix.build(self.output, embed_catalog_source=path)
+            with self.assertRaisesRegex(VPNError, "update-public-key"):
+                build_unix.build(self.output, embed_catalog_source=path)
+            self.run.assert_not_called()
+            build_unix.build(self.output, embed_catalog_source=path, public_key=public_key)
         for call in self.run.call_args_list:
             if "PyInstaller" in call.args[0]:
                 for private_name in (SOURCE_FILENAME, MAC_CACHE_KEY_FILENAME):
                     self.assertFalse(any(private_name in value for value in call.args[0]))
-        self.assertEqual(self.signed_sources, [source])
+        self.assertEqual(self.signed_sources, [None, source])
         self.assertFalse((self.output / SOURCE_FILENAME).exists())
         resource = f"VPN-X.app/Contents/Resources/{SOURCE_FILENAME}"
         key_path = f"VPN-X.app/Contents/Resources/{MAC_CACHE_KEY_FILENAME}"
         key = (self.output / key_path).read_bytes()
         self.assertEqual(len(key), 32)
-        self.assertEqual(self.signed_keys, [key])
+        self.assertEqual(self.signed_keys, [None, key])
         self.assertEqual(CatalogSource.load(self.output / resource), source)
         archive = self.output / f"{RELEASE_NAME}-darwin-arm64.zip"
         if os.name == "posix":
@@ -245,16 +303,17 @@ class UnixBuildTests(unittest.TestCase):
             self.assertEqual([name for name in bundle.namelist() if SOURCE_FILENAME in name], [resource])
             self.assertEqual(bundle.read(resource), (self.output / resource).read_bytes())
             self.assertEqual(bundle.read(key_path), key)
+            self.assertEqual(bundle.read("VPN-X.app/Contents/_CodeSignature/CodeResources"), b"personal")
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(bundle.getinfo(key_path).external_attr >> 16), 0o600)
-        self.check_update("darwin")
+        self.check_update("darwin", public_key=public_key)
 
     def test_personal_mac_builds_generate_independent_cache_keys(self):
         with patch.object(build_unix.sys, "platform", "darwin"):
             for _ in range(2):
                 build_unix.build(self.output, embed_catalog_source=self.root / SOURCE_FILENAME)
-        self.assertEqual(len(self.signed_keys), 2)
-        self.assertNotEqual(*self.signed_keys)
+        self.assertEqual(self.signed_keys[::2], [None, None])
+        self.assertNotEqual(*self.signed_keys[1::2])
 
     def test_embedded_source_requires_mac_and_excludes_sidecar(self):
         path = self.root / SOURCE_FILENAME
@@ -281,7 +340,7 @@ class UnixBuildTests(unittest.TestCase):
             command = self.run.call_args_list[0].args[0]
             self.assertTrue(any(value.endswith("update-public-key.bin:.") for value in command))
             identities = [call.args[0] for call in self.run.call_args_list if "--check-update" in call.args[0]]
-            self.assertEqual(len(identities), 2)
+            self.assertEqual(len(identities), 1)
             for check in identities:
                 self.assertEqual(check[2:], [APP_VERSION, "darwin", "arm64", public_key.read_bytes().hex()])
             self.assertFalse(any(SOURCE_FILENAME in value for value in command))
@@ -293,7 +352,7 @@ class UnixBuildTests(unittest.TestCase):
                 self.assertIn("VPN-X/catalog-source.json", bundle.namelist())
                 info = plistlib.loads(bundle.read("VPN-X/VPN-X.app/Contents/Info.plist"))
                 self.assertEqual(info["CFBundleShortVersionString"], APP_VERSION)
-            self.check_update("darwin")
+            self.check_update("darwin", public_key=public_key)
 
     def test_invalid_key_or_stale_private_source_blocks_masked_build(self):
         with self.assertRaises(VPNError):

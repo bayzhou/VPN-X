@@ -5,6 +5,12 @@
 
 ## macOS 通用版
 
+**macOS V1.9 的第二次发布引入整包更新。** 旧版更新程序只接受单文件更新包，同版本也不会触发下载。
+使用 V1.8 或首次发布的 V1.9 的用户需要按 ⌘Q 退出应用，再用重新发布的安装 ZIP 手动替换一次
+`VPN-X.app`。保留用户数据目录。个人版用户应获取重新发布的个人版安装包，以便接收后续在线更新。
+
+### 构建安装包与更新包
+
 以下流程在 Apple 芯片 Mac 上使用支持 universal2 的 Python 3.13、Xcode 命令行工具和 Rosetta。
 此构建使用 PySide6 Essentials 6.9.3，以兼顾仍在使用较早 macOS 版本的 Intel 设备。
 `prepare_universal_deps` 会从同版本的另一架构 wheel 取出对应扩展，在专用虚拟环境里合并和临时签名。
@@ -43,6 +49,19 @@ python -m scripts.build_unix --universal2 \
 屏蔽版不含订阅密钥、缓存密钥、更新地址和专用更新公钥。未屏蔽安装包仅可放入受控的私有目录。
 本地构建使用临时签名。通过 Apple 开发者身份分发时，需另行完成开发者签名和公证。
 
+构建脚本用 PyInstaller 的 `--onedir --windowed` 生成完整应用，写入版本号、签名并运行自检。
+在加入任何个人资源之前，先把这份应用写入 `-Update.zip`。更新 ZIP 包含以下内容。
+
+| 路径 | 内容 |
+| --- | --- |
+| `VPN-X/target.json` | `platform` 为 `darwin`，`arch` 为 `universal2`，`version` 与 `APP_VERSION` 一致 |
+| `VPN-X/VPN-X.app/Contents/` | 完整的签名应用，包括主程序、框架、Mihomo 和资源，保留相对符号链接与可执行权限 |
+
+个人版构建完成更新 ZIP 后，才向安装包内加入 `catalog-source.json` 和随机生成的 `local-data-key.bin`，
+重新签名并自检。更新 ZIP 不含这两个文件。安装 ZIP 供用户解压安装，更新 ZIP 供应用自动下载。
+
+### 发布与安装在线更新
+
 以下命令将两个架构共用的更新 ZIP 和签名清单单独放入 `OSS` 目录。将 `base` 换成实际 HTTPS 目录，不带末尾斜线。
 
 ```sh
@@ -56,8 +75,18 @@ python -m scripts.sign_update sign "$keys/vpn-x-signing.pem" \
   "$out/OSS/$file" "$base/$file" "$out/OSS/vpn-x-darwin-universal2.json"
 ```
 
-先上传 `-Update.zip`，再上传 `vpn-x-darwin-universal2.json`。更新 ZIP 只含程序和平台说明。
-客户端核对签名、架构、程序版本和下载摘要。Mac 公钥已经内置。线上无须上传任何密钥。
+先上传 `-Update.zip`，再上传 `vpn-x-darwin-universal2.json`。公钥已内置于应用，无须另行上传密钥文件。
+客户端验证清单签名、更新包大小和摘要，再检查应用标识、版本、架构、更新公钥及代码签名。
+
+应用所在目录必须可写，例如 `/Applications` 或当前用户的 `~/Applications`。更新程序在同一目录暂存新版，
+从现有个人版复制内置目录来源和 AI 缓存密钥。复制后仅对临时签名的应用重新签名。
+若需要修改 Apple 开发者签名的应用，更新会停止，请改用匹配的完整安装包。
+
+自检通过后，更新程序在原位置交换新旧应用并启动新版。若启动检查失败，程序尝试换回旧应用并重新启动。
+如果无法确认备份归属或回滚失败，会保留备份。新版确认启动后清理旧应用和已用完的更新包。
+新版本直接从安装的 `VPN-X.app` 启动。设置、目录来源和订阅缓存仍保存在
+`~/Library/Application Support/VPN-X`。启动维护时仅在旧 `runtime/current.json` 验签通过、
+版本不高于当前应用且对应程序摘要匹配时清理旧运行程序和清单。
 
 ## Linux 和单架构 macOS
 
@@ -79,8 +108,7 @@ python -m scripts.sign_update sign /path/to/vpn-x-signing.pem dist/V1.9/linux-x8
 ```
 
 Linux 更新在可写的安装目录中暂存程序，使用硬链接保留旧版本，通过启动检查后清理备份。
-macOS 在用户数据目录中启用签名验证通过的新版程序，原始应用包负责启动和验证。Finder 显示安装包版本，
-运行中的版本以 VPN-X 窗口为准。
+单架构 macOS 也采用上述完整应用更新流程，`target.json` 的 `arch` 与构建架构一致。
 
 ## Windows 构建与更新
 
