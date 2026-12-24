@@ -12,10 +12,10 @@ from zipfile import ZipFile
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import requests
 
-from app_info import APP_VERSION, EXE_NAME
-from automation import Engine
-from catalog import CatalogSource, VPNError, load_catalog_source
-import updates
+from vpnx.app_info import APP_VERSION, EXE_NAME
+from vpnx.core.automation import Engine
+from vpnx.core.catalog import CatalogSource, VPNError, load_catalog_source
+from vpnx.services import updates
 
 if sys.platform == "win32":
     import pywintypes
@@ -282,7 +282,7 @@ class Updates(unittest.TestCase):
         lock = win32file.CreateFile(str(source), win32con.GENERIC_READ, 0, None, win32con.OPEN_EXISTING, 0, None)
         try:
             with patch.object(updates.time, "sleep", side_effect=lambda _: lock.Close()) as wait:
-                updates.write_version_files(staging, self.root / "1.8", [Path(EXE_NAME)])
+                updates.write_version_files(staging, self.root / APP_VERSION, [Path(EXE_NAME)])
             wait.assert_called_once()
         finally:
             lock.Close()

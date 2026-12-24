@@ -7,7 +7,7 @@ from PySide6.QtGui import QWindow
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMainWindow
 
-from ui_titlebar import QtWindowDecoration, TitleBar
+from vpnx.ui.titlebar import QtWindowDecoration, TitleBar
 
 
 class QtFrameTests(unittest.TestCase):

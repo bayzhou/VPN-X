@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -8,8 +9,8 @@ from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
-from ui_transitions import PageTurnStack
-from vpn_x import Window
+from vpnx.app import Window
+from vpnx.ui.transitions import PageTurnStack
 
 
 class AIDialogTests(unittest.TestCase):
@@ -27,6 +28,30 @@ class AIDialogTests(unittest.TestCase):
         window.open_ai()
         self.dialog = window.ai_dialog
         QTest.qWait(self.dialog.turn.motion.duration() + 70)
+
+    def test_window_controls_follow_desktop_conventions(self):
+        dialog = self.dialog
+        window = dialog.window
+        native = sys.platform == "darwin"
+        for widget, controls in ((window, ("titleBar", "closeWindow", "minimizeWindow", "fullScreenWindow")),
+                                 (dialog, ("aiTitle", "aiClose"))):
+            flags = widget.windowFlags()
+            self.assertEqual(bool(flags & Qt.WindowType.FramelessWindowHint), not native)
+            for name in controls:
+                self.assertEqual(widget.findChild(QWidget, name) is None, native, name)
+            if native:
+                self.assertTrue(flags & Qt.WindowType.WindowTitleHint)
+                self.assertTrue(flags & Qt.WindowType.WindowCloseButtonHint)
+                self.assertTrue(widget.mask().isEmpty())
+        if native:
+            self.assertTrue(window.windowFlags() & Qt.WindowType.WindowMinimizeButtonHint)
+            self.assertTrue(window.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint)
+            self.assertTrue(window.windowFlags() & Qt.WindowType.WindowFullscreenButtonHint)
+            # Qt maps ControlModifier to Command on macOS. Cmd+W must only
+            # dismiss the active panel, never the parent behind it.
+            QTest.keyClick(dialog.input, Qt.Key.Key_W, Qt.KeyboardModifier.ControlModifier)
+            self.assertFalse(dialog.isVisible())
+            self.assertTrue(window.isVisible())
 
     def test_theme_follows_system_until_overridden_and_survives_settings_saves(self):
         window = self.dialog.window

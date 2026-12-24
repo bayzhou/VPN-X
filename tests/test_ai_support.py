@@ -7,10 +7,15 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from ai_support import (DAILY_LIMIT, DailyQuota, cloud_answer, key_file, load_ai_config, local_answer,
-                        read_topics, save_ai_config)
-from catalog import (DEFAULT_AI_MODEL, VPNError, decode_catalog, decode_catalog_details, encrypt, protect,
-                     validate_ai_model)
+from vpnx import platform_paths
+from vpnx.core.catalog import (
+    CatalogSource, DEFAULT_AI_MODEL, VPNError, decode_catalog, decode_catalog_details,
+    encrypt, protect, validate_ai_model,
+)
+from vpnx.services.ai_support import (
+    DAILY_LIMIT, DailyQuota, cloud_answer, key_file, load_ai_config, local_answer,
+    read_topics, restore_ai_config, save_ai_config,
+)
 
 
 def memory_keyring():
@@ -22,6 +27,15 @@ def memory_keyring():
 
 
 class AISupportTests(unittest.TestCase):
+    def mac_bundle(self, path):
+        self.enterContext(patch.object(platform_paths, "FROZEN", True))
+        app = path / "VPN-X.app" / "Contents"
+        self.enterContext(patch.object(platform_paths, "APP_DIR", app / "MacOS"))
+        key = app / "Resources" / platform_paths.MAC_CACHE_KEY_FILENAME
+        key.parent.mkdir(parents=True)
+        key.write_bytes(bytes(range(32)))
+        return key
+
     def test_vxp_preserves_key_under_encryption_and_legacy_payload_still_loads(self):
         rows = [{"name": "Example", "url": "https://example.test/subscribe"}]
         password = "local-catalog-password"
@@ -38,9 +52,11 @@ class AISupportTests(unittest.TestCase):
             validate_ai_model("bad model\nname")
 
     def test_local_key_storage_is_encrypted_and_bound_to_source(self):
-        # Windows still exercises DPAPI. Other platforms use a private in-memory store in tests.
-        with TemporaryDirectory() as tmp, patch("catalog._credential_store", return_value=memory_keyring()):
+        # Windows uses DPAPI. macOS gets a test bundle, Linux an in-memory store.
+        with TemporaryDirectory() as tmp, patch("vpnx.core.catalog._credential_store", return_value=memory_keyring()):
             path = Path(tmp)
+            if sys.platform == "darwin":
+                self.mac_bundle(path)
             key = "sk-test-local-secret"
             save_ai_config(path, "source-a", key, "deepseek-v4-pro")
             self.assertNotIn(key.encode(), key_file(path).read_bytes())
@@ -52,27 +68,83 @@ class AISupportTests(unittest.TestCase):
     def test_unix_credentials_reuse_the_native_key_and_reject_tampering(self):
         for platform in ("darwin", "linux"):
             store = memory_keyring()
-            with (self.subTest(platform=platform), patch.object(sys, "platform", platform),
-                  patch("catalog._credential_store", return_value=store)):
+            with (self.subTest(platform=platform), TemporaryDirectory() as folder, patch.object(sys, "platform", platform),
+                  patch("vpnx.core.catalog._credential_store", return_value=store)):
+                if platform == "darwin":
+                    key = self.mac_bundle(Path(folder))
                 first = protect(b"example")
                 second = protect(b"example")
                 self.assertNotEqual(first, second)
                 self.assertEqual(protect(first.encode(), decode=True), b"example")
                 self.assertEqual(protect(second, decode=True), b"example")
-                store.set_password.assert_called_once()
-                self.assertEqual(len(base64.b64decode(store.set_password.call_args.args[2])), 32)
                 damaged = bytearray(base64.b64decode(first))
                 damaged[-1] ^= 1
                 with self.assertRaises(VPNError):
                     protect(base64.b64encode(damaged), decode=True)
+                if platform == "darwin":
+                    self.assertEqual(store.mock_calls, [])
+                    key.unlink()
+                else:
+                    store.set_password.assert_called_once()
+                    self.assertEqual(len(base64.b64decode(store.set_password.call_args.args[2])), 32)
                 missing = memory_keyring()
-                with patch("catalog._credential_store", return_value=missing), self.assertRaises(VPNError):
+                with patch("vpnx.core.catalog._credential_store", return_value=missing), self.assertRaises(VPNError):
                     protect(first, decode=True)
                 missing.set_password.assert_not_called()
 
+    @patch.object(sys, "platform", "darwin")
+    def test_mac_migrates_and_rotates_cache_from_matching_vxp_without_keychain(self):
+        with TemporaryDirectory() as tmp, patch("vpnx.core.catalog._credential_store") as credentials:
+            data = Path(tmp)
+            key = self.mac_bundle(data)
+            source = CatalogSource("https://example.test/a.vxp", "test-catalog-password")
+            old = data / "ai-key.json.enc"
+            old.write_bytes(b"legacy-keychain-ciphertext")
+            self.assertEqual(restore_ai_config(data, source), ("", DEFAULT_AI_MODEL))
+            expected = "sk-example-case-only", "deepseek-v4-pro"
+            cache = data / f"subscriptions-{source.identity()}.vxp"
+            cache.write_bytes(encrypt([{"name": "Example", "url": "https://example.test/sub"}],
+                                      source.key, ai_key=expected[0], ai_model=expected[1]))
+            self.assertEqual(restore_ai_config(data, source), expected)
+            first = key_file(data).read_bytes()
+            self.assertNotIn(expected[0].encode(), first)
+            with patch("vpnx.services.ai_support.decode_catalog_details", side_effect=AssertionError):
+                self.assertEqual(restore_ai_config(data, source), expected)
+            other = CatalogSource("https://example.test/b.vxp", source.key)
+            self.assertEqual(restore_ai_config(data, other), ("", DEFAULT_AI_MODEL))
+            key.write_bytes(bytes(reversed(range(32))))
+            self.assertEqual(restore_ai_config(data, source), expected)
+            self.assertNotEqual(key_file(data).read_bytes(), first)
+            self.assertEqual(load_ai_config(data, source.identity()), expected)
+            self.assertEqual(old.read_bytes(), b"legacy-keychain-ciphertext")
+            key.unlink()
+            key_file(data).unlink()
+            self.assertEqual(restore_ai_config(data, source), expected)
+            self.assertFalse(key_file(data).exists())
+            credentials.assert_not_called()
+
+    @patch.object(sys, "platform", "darwin")
+    def test_mac_rejects_external_or_invalid_cache_keys(self):
+        with TemporaryDirectory() as tmp, patch("vpnx.core.catalog._credential_store") as credentials:
+            data = Path(tmp)
+            key = self.mac_bundle(data)
+            for bad in (b"", bytes(31), bytes(33)):
+                key.write_bytes(bad)
+                with self.assertRaises(VPNError):
+                    protect(b"example")
+            key.unlink()
+            sibling = data / key.name
+            sibling.write_bytes(bytes(32))
+            with self.assertRaises(VPNError):
+                protect(b"example")
+            key.symlink_to(sibling)
+            with self.assertRaises(VPNError):
+                protect(b"example")
+            credentials.assert_not_called()
+
     def test_locked_keyring_does_not_write_or_replace_credentials(self):
         with (TemporaryDirectory() as tmp, patch.object(sys, "platform", "linux"),
-              patch("catalog._credential_store", side_effect=RuntimeError("locked"))):
+              patch("vpnx.core.catalog._credential_store", side_effect=RuntimeError("locked"))):
             path = Path(tmp)
             with self.assertRaises(VPNError):
                 save_ai_config(path, "source", "sk-test-local-secret")
@@ -113,7 +185,7 @@ class AISupportTests(unittest.TestCase):
         session.post.return_value = response
         key = "sk-test-remote-secret"
         secret = "private-password"
-        with patch("ai_support.requests.Session", return_value=session):
+        with patch("vpnx.services.ai_support.requests.Session", return_value=session):
             result = cloud_answer(key, f"TUN 有问题 {secret}", [("user", "too old"),
                                   ("assistant", "word" * 200), ("user", "https://private.example/token")],
                                   "代理运行中", topics, model="deepseek-v4-pro", secrets=(secret,))

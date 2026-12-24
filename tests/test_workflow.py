@@ -11,10 +11,11 @@ import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-import automation
-from catalog import (CatalogDownloadError, CatalogSource, Node, Profile, Vendor, decode_catalog, decrypt,
-                     direct_hosts, encrypt, parse_yaml, VPNError, vendors)
-import verge
+from vpnx.core import automation, verge
+from vpnx.core.catalog import (
+    CatalogDownloadError, CatalogSource, Node, Profile, Vendor, decode_catalog, decrypt,
+    direct_hosts, encrypt, parse_yaml, VPNError, vendors,
+)
 
 
 @contextmanager
@@ -474,7 +475,7 @@ proxy-groups:
                 return real_request(url, **kwargs)
 
             def download(vendor, **kwargs):
-                from catalog import parse_profile
+                from vpnx.core.catalog import parse_profile
                 self.assertEqual(vendor.urls, (provider,))
                 return parse_profile(vendor, parse_yaml(subscription), 7, engine.log, fetch), []
 

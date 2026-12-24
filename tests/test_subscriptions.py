@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 import httpx
 
-from catalog import Vendor, VPNError, decrypt, encrypt, vendors
-from subscription_refresh import RateLimited, first_profile, race
+from vpnx.core.catalog import Vendor, VPNError, decrypt, encrypt, vendors
+from vpnx.core.subscription_refresh import RateLimited, first_profile, race
 
 
 async def respond(writer, status, body=b""):
@@ -137,7 +137,7 @@ class SubscriptionRaceTests(unittest.IsolatedAsyncioTestCase):
 
         vendor = Vendor("Demo", "https://test.example/primary", backup_urls=("https://test.example/backup",))
         client = httpx.AsyncClient(transport=httpx.MockTransport(respond_to))
-        with patch("subscription_refresh.httpx.AsyncClient", return_value=client):
+        with patch("vpnx.core.subscription_refresh.httpx.AsyncClient", return_value=client):
             profile, issues = await asyncio.wait_for(first_profile(vendor, None, lambda: None), timeout=2)
         self.assertEqual(list(profile.nodes), ["Backup"])
         self.assertEqual(issues, [])

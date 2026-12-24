@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vpn-x"
+dynamic = ["version"]
+description = "VPN-X desktop client for managing and selecting proxy subscriptions"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6-Essentials>=6.8,<7",
+    "cryptography>=44,<49",
+    "requests>=2.32.4,<3",
+    "httpx>=0.28,<1",
+    "PyYAML>=6.0.2,<7",
+    "pywin32>=308; sys_platform == 'win32'",
+    "keyring>=25,<26; sys_platform == 'linux'",
+    "regex>=2025.7",
+]
+
+[project.optional-dependencies]
+build = [
+    "pyinstaller>=6.8,<7",
+    "Pillow",
+    # Keep the deployment target of the Mac release compatible with older Intel Macs.
+    "PySide6-Essentials==6.9.3; sys_platform == 'darwin' and python_version < '3.14'",
+]
+
+[project.gui-scripts]
+vpn-x = "vpnx.app:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "vpnx.app_info.APP_VERSION"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+vpnx = ["assets/logo.ico", "assets/vpnx-guide.md", "assets/macos/AppIcon.icns", "assets/macos/AppIcon.svg"]

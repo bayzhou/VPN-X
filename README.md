@@ -19,36 +19,29 @@ VPN-X 是一款面向 Windows 10/11、macOS 和 Linux 的 Mihomo 自动代理工
 
 ### Windows
 
-运行 `VPN-X-V1.8-Setup.exe` 安装，再从开始菜单打开 VPN-X，按提示授予管理员权限。
+运行对应版本的 Windows 安装程序（`*-Setup.exe`），再从开始菜单打开 VPN-X，按提示授予管理员权限。
 安装包已包含 Clash Verge Rev、Mihomo 和 7-Zip。用户设置和目录来源保存在
 `%LOCALAPPDATA%\VPN-X`，软件更新不会覆盖已有配置值。启动时，安装包中的默认来源会补齐本机未设置的 VXP 来源和更新地址。从旧版便携包迁移时，可通过高级模式导入原来的 `catalog-source.json`。
 
 ### macOS 和 Linux
 
-使用与本机系统及处理器匹配的发行包（x86_64 或 arm64）。macOS 解压 ZIP 后打开 `VPN-X.app`，
-Linux 解压 tar.gz 后运行 `VPN-X` 目录中的 `./VPN-X`。如有随附的 `catalog-source.json`，
-请将它与应用放在同一目录。首次运行会将来源带入本机配置，也可以在高级模式导入。
+macOS 通用版（`darwin-universal2`）同时支持 Apple 芯片和 Intel。V1.9 通用包的组件最低系统要求为 macOS 12。
+解压 ZIP 后，将 `VPN-X.app`
+拖入「应用程序」即可。个人版首次启动时会从应用内置的目录来源补齐缺失配置，已有来源优先。
+若另有 `catalog-source.json`，在「高级模式」中导入。不要把含有密钥的文件放在共享的「应用程序」目录。
+Linux 下载与本机匹配的 arm64 或 x86_64 版本，解压 tar.gz 后运行 `VPN-X` 目录中的 `./VPN-X`，随附的来源文件应与可执行文件放在一起。
 
-- **macOS** 将数据保存在 `~/Library/Application Support/VPN-X`。系统代理通过
+- **macOS** 使用原生标题栏，点左上角红色按钮或按 ⌘W 可关闭当前窗口，按 ⌘Q 可退出应用。
+  要恢复主窗口，可点程序坞图标，或从菜单栏图标和「窗口」菜单中选择「打开 VPN-X」。
+  数据保存在 `~/Library/Application Support/VPN-X`。系统代理通过
   `networksetup` 按启用的网络服务设置。请使用有权更改网络设置的账户。启用 TUN 时按提示授权。
 - **Linux** 将数据保存在 `$XDG_CONFIG_HOME/vpn-x`，默认是 `~/.config/vpn-x`。
   GNOME 系统代理需要 `gsettings`，KDE 5/6 需要 `kreadconfig`、`kwriteconfig` 的对应版本及
   `dbus-send`。其他桌面可使用 TUN，需要 `/dev/net/tun`、polkit 的 `pkexec` 及图形授权服务。
 - 普通界面和连接测试按当前用户权限运行。请用桌面账户打开 VPN-X，TUN 单独申请内核权限。
-  本机 AI 缓存使用 macOS 钥匙串或 Linux Secret Service 保护。凭据库不可用时，本次同步的 AI 配置仅在内存中使用。
-
-用 Python 3.12 从源码运行时，在项目目录执行以下命令。准备脚本下载并核对本机架构的
-Mihomo v1.19.33 和分流数据。Linux 桌面还需安装 Qt 所需的 OpenGL、XCB 或 Wayland 运行库。
-
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python prepare_unix.py
-python vpn_x.py --check-startup
-python vpn_x.py --check-clash
-python vpn_x.py
-```
+  macOS 个人版用应用包中的独立密钥保护 AI 缓存，不访问钥匙串。重装后若密钥已更换，
+  会从当前来源对应的加密 VXP 缓存恢复设置。无包内密钥时只使用 VXP 和内存。
+  Linux 通过 Secret Service 保护本机 AI 缓存。
 
 ## 首次使用
 
@@ -117,70 +110,37 @@ Verge 的配置切换或内核重启可能结束运行中的 VPN-X 接管，此�
 后台内核通过带密钥的本机控制器接收指令，窗口模式通过 Windows 本机命名管道接收指令。
 如果回退到 Clash Verge 窗口，其自身配置仍由 Clash Verge 保存到 Windows 应用数据目录。
 
-## 目录格式与构建
+## 项目结构
 
-「高级模式」默认进入密码为 `admin`。进入后可以维护目录来源、修改进入密码，以及填写厂商并导出 `.vxp`。
-双击订阅链接列可以为一个厂商填写多条 HTTPS 链接，每行一条。每家厂商可填写 1–999 的优先级，数字越小越优先。导出的加密文件包含当前的网络接入方式、
-代理模式、优先地区、更新间隔、测试地址及自定义直连地址。接收端启用代理配置锁定时保留本机设置。
+| 路径 | 用途 |
+| --- | --- |
+| [src/vpnx](src/vpnx) | 应用入口、版本号和路径管理 |
+| [core](src/vpnx/core) | 订阅目录、节点选择、连接和恢复 |
+| [ui](src/vpnx/ui) | 窗口控件、对话框和主题 |
+| [platforms](src/vpnx/platforms) | 各系统的进程管理和代理接口 |
+| [services](src/vpnx/services) | 软件更新和 AI 服务 |
+| [assets](src/vpnx/assets) | 图标与应用内使用指南 |
+| [scripts](scripts) | 内核准备、打包和更新签名 |
+| [packaging/windows](packaging/windows) | Windows 构建脚本、启动器和安装器 |
+| [tests](tests) | 自动化测试 |
 
-`catalog-source.json` 是独立的 UTF-8 JSON 文件，包含字符串字段 `url`、`key` 和可选的 `update_url`。
-链接须为 HTTPS，密钥长度为 12 至 1024 个字符。高级模式可保存、导入或导出此文件。
-`url` 是 VXP 下载地址，`key` 用于解密；`update_url` 指向已签名的 HTTPS 更新清单 JSON，
-清单中指定 ZIP 下载地址。制作 `.vxp` 时使用高级模式输入框中的密钥。
-这个 JSON 明文保存密钥，可交给需要使用该来源的终端。
+## 从源码运行
 
-`.vxp` 格式：7 字节魔数 `VPN-X\0\x01`、16 字节随机盐、12 字节随机 nonce，
-随后为 AES-256-GCM 密文及 16 字节认证标签。认证附加数据为魔数。用 UTF-8 密钥字符串
-经 scrypt（N=131072、r=8、p=1）派生 32 字节加密密钥。新版 UTF-8 JSON 包含
-`vendors` 和 `settings`。厂商记录包含 `name`、首条链接 `url` 和可选的整数 `priority`。有多条链接时，
-`urls` 数组保存全部链接，旧版客户端可继续读取 `url`。旧版仅有厂商数组的文件使用相同密钥时仍可导入。
-自定义直连地址保存在首条厂商记录的 `direct_hosts` 字段，旧版客户端会忽略这个字段并继续读取订阅。
-目录缺少该字段时保留本机直连地址，字段为空时会清空接收端的直连列表。
-导出和解密使用所配置的目录密钥。管理页密码只控制页面的进入权限。
-
-### macOS 和 Linux 原生构建与更新
-
-先按上面的源码运行步骤准备环境和内核，在目标系统与架构下执行以下命令。
+用 Python 3.12 从源码运行时，在项目目录执行以下命令。准备脚本下载并核对本机架构的
+Mihomo v1.19.33 和分流数据。Linux 桌面还需安装 Qt 所需的 OpenGL、XCB 或 Wayland 运行库。
 
 ```sh
-python -m pip install "pyinstaller>=6.8,<7" Pillow
-python build_unix.py
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m scripts.prepare_unix
+python -m vpnx --check-startup
+python -m vpnx --check-clash
+python -m vpnx
 ```
 
-默认输出到 `dist/V1.8/<平台>-<架构>/masked`。可使用 `--output-dir` 指定单独目录。
-需要预配置时，传入 `--catalog-source /path/to/catalog-source.json`。要启用在线更新，同时指定
-`--update-public-key /path/to/update-public-key.bin`。来源文件仅随首次分发包提供。macOS 本地构建使用
-临时签名，对外分发前需在 Mac 上完成相应的开发者签名和公证。
+在 Windows 使用 PowerShell 激活 `.venv`，安装同一份依赖，然后运行 `python -m vpnx`。
+Windows 的内核由 Clash Verge 提供。所有平台都在仓库根目录执行 `python -m unittest discover -s tests` 运行测试。
+依赖和入口在 [pyproject.toml](pyproject.toml) 中维护。运行时下载的 `clash/` 和打包输出 `dist/` 不提交到仓库。
 
-每种平台和架构单独生成并发布更新 ZIP 和清单，各自的 `update_url` 指向对应的清单。可以共用 VXP。
-例如在 Linux x86_64 中，对已内置更新公钥的构建签名：
-
-```sh
-python sign_update.py sign /path/to/vpn-x-signing.pem dist/V1.8/linux-x86_64/unmasked/VPN-X-V1.8-linux-x86_64-Update.zip https://updates.example.com/linux/x86_64/VPN-X-V1.8-linux-x86_64-Update.zip vpn-x-linux-x86_64.json
-```
-
-Linux 更新在可写的安装目录中暂存程序，使用硬链接保留旧版本，通过启动检查后清理备份。
-macOS 在用户数据目录中启用签名验证通过的新版程序，原始应用包负责启动和验证。Finder 显示安装包版本，
-运行中的版本以 VPN-X 窗口为准。
-
-### Windows 构建与更新
-
-在该目录下，用 64 位 Python 3.12、7-Zip 和 [Inno Setup](https://jrsoftware.org/inno-setup) 构建。安装器可选目录，目标须在本地磁盘上且普通用户不能写入；结束页可选择运行 VPN-X。
-
-```powershell
-python -m pip install -r requirements.txt pyinstaller
-.\build.ps1 -OutputDirectory 'dist' -Installer 'C:\路径\Clash.Verge_2.5.10_x64-setup.exe' -SevenZip 'C:\Program Files\7-Zip\7z.exe' -ISCC 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' -ChineseMessages 'C:\路径\ChineseSimplified.isl' -CatalogSource 'C:\路径\catalog-source.json'
-```
-
-构建生成首次安装所需的 `VPN-X-V1.8-Setup.exe`。配置更新公钥后可生成 `VPN-X-V1.8-Update.zip`。
-安装包包含 7-Zip 命令行程序和许可，7-Zip 源码见 [官方仓库](https://github.com/ip7z/7zip)。
-更新 ZIP 不带用户来源文件。要启用自建更新源，先生成 Ed25519 密钥对。私钥应单独保管，只将公钥内置到安装包：
-
-```powershell
-python sign_update.py keygen 'C:\签名\vpn-x-signing.pem' 'C:\签名\update-public-key.bin'
-# 构建时加 -UpdatePublicKey 'C:\签名\update-public-key.bin' -UpdateUrl 'https://updates.example.com/vpn-x.json'
-python sign_update.py sign 'C:\签名\vpn-x-signing.pem' 'dist\VPN-X-V1.8-Update.zip' 'https://updates.example.com/VPN-X-V1.8-Update.zip' 'dist\vpn-x.json'
-```
-
-先上传 ZIP，再发布清单。后续版本继续使用同一把签名密钥；如果未内置公钥，安装包可以正常安装运行，
-但无法信任线上更新。
+有关目录管理、版本号、构建和发布，请参阅 [VXP 目录格式](docs/catalog.md) 和 [构建与更新](docs/release.md)。

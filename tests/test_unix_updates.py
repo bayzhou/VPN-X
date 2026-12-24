@@ -13,11 +13,10 @@ from zipfile import ZipFile, ZipInfo
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from app_info import APP_VERSION
-from catalog import VPNError
-from sign_update import signed_manifest
-import unix_updates
-import updates
+from scripts.sign_update import signed_manifest
+from vpnx.app_info import APP_VERSION
+from vpnx.core.catalog import VPNError
+from vpnx.services import unix_updates, updates
 
 
 class UnixUpdateTests(unittest.TestCase):
@@ -94,6 +93,36 @@ class UnixUpdateTests(unittest.TestCase):
             updates.verify_manifest(self.manifest.read_bytes(), self.public)
         with self.assertRaises(VPNError):
             updates.archive_files(self.archive)
+
+    def test_one_signed_universal_release_serves_both_mac_architectures(self):
+        self.target.update(platform="darwin", arch="universal2")
+        self.package()
+        raw = self.manifest.read_bytes()
+        with patch.object(sys, "platform", "darwin"):
+            for arch in ("arm64", "x86_64"):
+                with self.subTest(arch=arch), patch.object(updates, "ARCH", arch):
+                    item = updates.verify_manifest(raw, self.public)
+                    self.assertEqual(item.arch, "universal2")
+                    updates.archive_files(self.archive, item)
+                    self.assertEqual(updates.check_update_identity(
+                        [APP_VERSION, "darwin", arch, self.public.hex()]), 0)
+        with self.assertRaisesRegex(VPNError, "架构"):
+            updates.verify_manifest(raw, self.public)
+        with self.assertRaisesRegex(VPNError, "架构"):
+            updates.archive_files(self.archive)
+
+    def test_universal_target_must_be_macos_and_match_the_signed_architecture(self):
+        self.target.update(arch="universal2")
+        with self.assertRaisesRegex(VPNError, "平台说明"):
+            self.package()
+        with patch.object(sys, "platform", "darwin"):
+            self.target.update(platform="darwin")
+            self.package()
+            item = updates.verify_manifest(self.manifest.read_bytes(), self.public)
+            self.target.update(arch="x86_64")
+            self.package()
+            with self.assertRaisesRegex(VPNError, "不一致"):
+                updates.archive_files(self.archive, item)
 
     def test_reject_windows_layout_unsafe_entries_and_mismatched_builds(self):
         with ZipFile(self.archive, "w") as bundle:

@@ -6,7 +6,8 @@ dist/
 *.vxp
 installers/*.exe
 /settings.json
-/catalog-source.json
+catalog-source.json
+macOS-key-passphrase.txt
 /restore.json.dpapi
 /Clash Verge/
 /clash/
@@ -14,8 +15,13 @@ installers/*.exe
 /updates/
 /ai-key.json.dpapi
 /ai-key.json.enc
+/ai-key.personal.enc
+local-data-key.bin
 /restore.json
 /ai-usage.json
 /.pass
 *.pem
 update-public-key.bin
+.venv-*/
+*.egg-info/
+.DS_Store

@@ -4,8 +4,8 @@ import json
 import unittest
 from unittest.mock import patch
 
-from catalog import VPNError
-import unix_proxy as proxy
+from vpnx.core.catalog import VPNError
+from vpnx.platforms import unix_proxy as proxy
 
 
 DIRECT = (["office.example"], ["10.20.30.40"])
