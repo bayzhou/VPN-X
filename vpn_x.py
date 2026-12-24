@@ -1,4 +1,4 @@
-"""VPN-X Windows desktop application."""
+"""VPN-X desktop application."""
 from __future__ import annotations
 
 import ctypes
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -17,22 +18,23 @@ import time
 import traceback
 
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QLockFile, QRectF, QSize, QThread, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QFont, QIcon, QPainterPath, QRegion
+from PySide6.QtGui import QFont, QIcon, QKeySequence, QPainterPath, QRegion, QShortcut
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
-    QSystemTrayIcon, QTableView, QVBoxLayout, QWidget,
+    QSystemTrayIcon, QTableView, QToolButton, QVBoxLayout, QWidget,
 )
 
 from app_info import APP_NAME, APP_VERSION
+from platform_paths import ASSETS, USER_DATA, WINDOWS, distribution_dir
 from ai_dialog import AIDialog
 from ai_support import GUIDE, load_ai_config, save_ai_config
 from ui_icons import application_icon, stroke_icon
-from ui_theme import light_palette
+from ui_theme import ComboBox, SpinBox, apply_theme
 from ui_titlebar import TitleBar, WindowDecoration, window_frame_result
-from ui_transitions import PageTurnStack
+from ui_transitions import PageTurn, PageTurnStack
 from automation import BACKUP_INTERVAL, DEFAULTS, HEALTH_INTERVAL, Engine
 from catalog import (
     CLOUDFLARE_CHECK, DEFAULT_AI_MODEL, DEFAULT_CHECK, PUBLIC_SETTINGS, SOURCE_FILENAME,
@@ -41,112 +43,6 @@ from catalog import (
 )
 from verge import Bench, DATA, LEGACY_DATA, find_verge
 import updates
-
-STYLE = """
-QMainWindow, QWidget#mainSurface, QDialog { background:#ffffff; }
-QWidget { color:#0d0d0d; }
-QLabel[role="headline"] { font-size:23px; font-weight:700; }
-QLabel[role="section"] { font-size:16px; font-weight:650; }
-QLabel[role="muted"] { color:#5d5d5d; }
-QLabel[role="warning"] { color:#262626; font-weight:600; }
-QFrame#connectionCard, QFrame#settingsCard, QFrame#passwordCard {
-    background:#f7f7f7; border:1px solid #e5e5e5; border-radius:18px;
-}
-QPushButton {
-    background:#fff; border:1px solid #dedede; border-radius:16px;
-    padding:5px 16px; min-height:20px; font-weight:600;
-}
-QPushButton:hover { background:#f4f4f4; border-color:#c8c8c8; }
-QPushButton:pressed { background:#e8e8e8; }
-QPushButton:focus { border-color:#767676; }
-QPushButton#proxyConfigLock:checked { background:#e5e5e5; }
-QPushButton[primary="true"] { background:#0d0d0d; color:#fff; border-color:#0d0d0d; min-width:74px; }
-QPushButton[primary="true"]:hover { background:#2f2f2f; }
-QPushButton[primary="true"]:pressed { background:#000000; }
-QPushButton[primary="true"]:focus { border-color:#767676; }
-QPushButton:disabled, QPushButton[primary="true"]:disabled {
-    background:#eeeeee; color:#767676; border-color:#e5e5e5;
-}
-QLineEdit, QComboBox, QSpinBox, QPlainTextEdit {
-    background:#fff; border:1px solid #dedede; border-radius:10px;
-    padding:5px 9px; min-height:21px; selection-background-color:#e5e5e5; selection-color:#0d0d0d;
-}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QPlainTextEdit:focus { border-color:#767676; }
-QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled { background:#f2f2f2; color:#696969; }
-QComboBox { padding-right:28px; }
-QComboBox::drop-down {
-    subcontrol-origin:padding; subcontrol-position:top right; width:25px; border:0;
-}
-QComboBox::down-arrow { image:url(:/qt-project.org/styles/commonstyle/images/arrow-down-16.png);
-    width:11px; height:11px; }
-QComboBox QAbstractItemView { background:#fff; border:1px solid #dedede; outline:0;
-    selection-background-color:#e9e9e9; selection-color:#0d0d0d; }
-QSpinBox { padding-right:27px; }
-QSpinBox::up-button, QSpinBox::down-button { subcontrol-origin:padding; width:23px; border:0; }
-QSpinBox::up-button { subcontrol-position:top right; }
-QSpinBox::down-button { subcontrol-position:bottom right; }
-QSpinBox::up-arrow { image:url(:/qt-project.org/styles/commonstyle/images/arrow-up-16.png);
-    width:9px; height:9px; }
-QSpinBox::down-arrow { image:url(:/qt-project.org/styles/commonstyle/images/arrow-down-16.png);
-    width:9px; height:9px; }
-QWidget#sidebar, QWidget#titleBar { background:#f7f7f7; }
-QWidget#sidebar { border-right:1px solid #e5e5e5; }
-QWidget#titleBar { border-bottom:1px solid #e5e5e5; }
-QLabel#titleBarName { font-size:15px; font-weight:700; }
-QToolButton#minimizeWindow, QToolButton#fullScreenWindow, QToolButton#closeWindow {
-    background:transparent; border:1px solid transparent; border-radius:8px; padding:0;
-}
-QToolButton#minimizeWindow:hover, QToolButton#fullScreenWindow:hover, QToolButton#closeWindow:hover {
-    background:#efefef;
-}
-QToolButton#minimizeWindow:pressed, QToolButton#fullScreenWindow:pressed, QToolButton#closeWindow:pressed {
-    background:#e3e3e3;
-}
-QToolButton#minimizeWindow:focus, QToolButton#fullScreenWindow:focus, QToolButton#closeWindow:focus {
-    border-color:#767676;
-}
-QPushButton#askAI {
-    text-align:left; background:transparent; border:1px solid #dedede; border-radius:11px;
-    padding:7px 10px; color:#0d0d0d; font-weight:550;
-}
-QPushButton#askAI:hover { background:#ededed; border-color:#d6d6d6; }
-QPushButton#askAI:pressed { background:#e6e6e6; }
-QPushButton#askAI:focus { border-color:#767676; }
-QListWidget#sidebarNav {
-    background:transparent; border:0; outline:0; font-weight:550;
-}
-QListWidget#sidebarNav::item {
-    background:transparent; border:1px solid transparent; border-radius:10px;
-    color:#5d5d5d; padding:8px 11px; min-height:18px;
-}
-QListWidget#sidebarNav::item:hover { background:#ededed; }
-QListWidget#sidebarNav::item:selected { background:#e6e6e6; color:#0d0d0d; }
-QListWidget#sidebarNav::item:selected:focus { border-color:#8b8b8b; }
-QTableWidget, QTableView {
-    background:#fff; alternate-background-color:#fafafa; border:1px solid #e5e5e5;
-    border-radius:14px; outline:0; selection-background-color:#e9e9e9; selection-color:#0d0d0d;
-}
-QHeaderView { background:#fff; }
-QHeaderView::section {
-    background:#f5f5f5; border:0; border-bottom:1px solid #e5e5e5;
-    color:#4d4d4d; padding:9px 10px; font-weight:600;
-}
-QHeaderView::section:first { border-top-left-radius:12px; }
-QHeaderView::section:last { border-top-right-radius:12px; }
-QFrame#nodeListFrame {
-    background:qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 #f5f5f5, stop:0.5 #f5f5f5, stop:0.501 #fff, stop:1 #fff);
-    border:1px solid #e5e5e5; border-radius:14px;
-}
-QTableView#nodeList { border:0; border-radius:0; }
-QTableView#nodeList QHeaderView { background:#f5f5f5; }
-QTableView#nodeList QHeaderView::section { border-radius:0; }
-QTableWidget::item, QTableView::item { border-bottom:1px solid #ededed; padding-left:9px; }
-QStatusBar { background:#fff; color:#5d5d5d; border-top:1px solid #ededed; }
-QStatusBar::item { border:0; }
-QProgressBar { background:#e8e8e8; border:0; border-radius:4px; }
-QProgressBar::chunk { background:#262626; border-radius:4px; }
-"""
 
 
 def banner(text, role):
@@ -459,7 +355,7 @@ class NodeTable(QAbstractTableModel):
 class EndpointChoice(QWidget):
     def __init__(self, options, hint):
         super().__init__()
-        self.presets = QComboBox()
+        self.presets = ComboBox()
         for name, address in options:
             self.presets.addItem(name, address)
         self.presets.addItem("自定义")
@@ -487,7 +383,7 @@ class EndpointChoice(QWidget):
 
 
 class Window(QMainWindow):
-    def __init__(self, data_dir=DATA, *, start_background=True, install_root=None):
+    def __init__(self, data_dir=None, *, start_background=True, install_root=None):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint |
                          Qt.WindowType.WindowMinimizeButtonHint | Qt.WindowType.WindowMaximizeButtonHint |
                          Qt.WindowType.WindowCloseButtonHint)
@@ -495,7 +391,10 @@ class Window(QMainWindow):
         self.resize(1040, 725)
         self.setMinimumSize(760, 590)
         self.restore_maximized = False
+        if data_dir is None:
+            data_dir = DATA if WINDOWS and not install_root else USER_DATA
         self.config_file = data_dir / "settings.json"
+        self.theme_mode = "system"
         self.source_file = data_dir / SOURCE_FILENAME
         self.catalog_source = CatalogSource()
         self.ai_key = ""
@@ -505,6 +404,7 @@ class Window(QMainWindow):
         self.last_job_ok = None
         self.source_error = ""
         self.install_root = install_root
+        self.defaults_dir = install_root if WINDOWS else (distribution_dir() if start_background else None)
         self.next_update = 0
         self.pending_update = None
         self.update_prompt = False
@@ -534,6 +434,7 @@ class Window(QMainWindow):
         self.events_timer.start()
         self.load_catalog_source()
         self.load_settings()
+        QApplication.styleHints().colorSchemeChanged.connect(self.system_theme_changed)
         self.timer = QTimer(self)
         self.timer.setInterval(30_000)
         self.timer.timeout.connect(self.tick)
@@ -646,10 +547,58 @@ class Window(QMainWindow):
         self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self.navigation, 1)
 
-        version = banner(f"V{APP_VERSION}", "muted")
-        version.setContentsMargins(10, 0, 0, 0)
-        layout.addWidget(version)
+        if not WINDOWS and not QSystemTrayIcon.isSystemTrayAvailable():
+            layout.addWidget(button("关闭代理并退出", self.request_exit))
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(4, 0, 6, 0)
+        switch = QFrame()
+        switch.setObjectName("themeSwitch")
+        switch.setAccessibleName("外观")
+        choices = QHBoxLayout(switch)
+        choices.setContentsMargins(3, 3, 3, 3)
+        choices.setSpacing(1)
+        self.theme_buttons = {}
+        for mode, label in (("system", "跟随系统"), ("light", "浅色模式"), ("dark", "深色模式")):
+            choice = QToolButton(switch)
+            choice.setToolTip(label)
+            choice.setAccessibleName(label)
+            choice.setCheckable(True)
+            choice.setAutoExclusive(True)
+            choice.setFixedSize(32, 26)
+            choice.setIcon(stroke_icon(mode))
+            choice.setIconSize(QSize(17, 17))
+            choice.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            choice.clicked.connect(lambda _, key=mode: self.change_theme(key))
+            choices.addWidget(choice)
+            self.theme_buttons[mode] = choice
+        footer.addWidget(switch)
+        footer.addStretch(1)
+        footer.addWidget(banner(f"V{APP_VERSION}", "muted"))
+        layout.addLayout(footer)
         return panel
+
+    def change_theme(self, mode):
+        if mode == self.theme_mode:
+            return
+        self.theme_mode = mode
+        self.refresh_theme(QApplication.styleHints().colorScheme())
+        try:
+            self.save_settings(self.saved)
+        except OSError:
+            self.statusBar().showMessage("外观已切换，无法保存到本机", 5000)
+
+    def system_theme_changed(self, scheme):
+        if self.theme_mode == "system":
+            self.refresh_theme(scheme)
+
+    def refresh_theme(self, scheme):
+        # A page turn holds screenshots of the previous palette until it finishes.
+        for turn in self.findChildren(PageTurn):
+            if turn.isVisible():
+                turn.finish()
+        self.theme_buttons[self.theme_mode].setChecked(True)
+        apply_theme(self.theme_mode, scheme)
 
     def open_ai(self):
         if self.ai_dialog is None:
@@ -716,10 +665,10 @@ class Window(QMainWindow):
         layout.addWidget(card)
 
         switch = QHBoxLayout()
-        self.vendor = QComboBox()
+        self.vendor = ComboBox()
         self.vendor.setPlaceholderText("所有厂商")
         self.vendor.setMinimumWidth(140)
-        self.group = QComboBox()
+        self.group = ComboBox()
         self.group.setPlaceholderText("各厂商首组")
         self.group.setMinimumWidth(170)
         self.vendor.currentIndexChanged.connect(self.fill_groups)
@@ -796,22 +745,22 @@ class Window(QMainWindow):
             "填写返回 HTTP 2xx 的测试地址",
         )
         form.addRow("连接测试", self.fields["check"])
-        hours = self.fields["hours"] = QSpinBox()
+        hours = self.fields["hours"] = SpinBox()
         hours.setRange(1, 720)
         hours.setSuffix(" 小时")
         form.addRow("自动更新间隔", hours)
-        net = self.fields["network"] = QComboBox()
+        net = self.fields["network"] = ComboBox()
         net.addItem("虚拟网卡 (TUN)", "tun")
-        net.addItem("Windows 系统代理", "system")
+        net.addItem("Windows 系统代理" if WINDOWS else "系统代理", "system")
         form.addRow("网络接入方式", net)
-        mode = self.fields["mode"] = QComboBox()
+        mode = self.fields["mode"] = ComboBox()
         mode.addItem("规则", "rule")
         mode.addItem("全局", "global")
         form.addRow("代理模式", mode)
         exceptions = self.fields["direct_hosts"] = QLineEdit()
         exceptions.setMaxLength(2000)
         exceptions.setPlaceholderText("例如：*.office.example.com, 10.1.2.3")
-        exceptions.setToolTip("规则模式下直连。使用 Windows 系统代理时，也加入系统代理例外。随 VXP 导出和同步。")
+        exceptions.setToolTip("规则模式下直连。使用系统代理时，也加入系统代理例外。随 VXP 导出和同步。")
         form.addRow("自定义直连地址", exceptions)
         box.addWidget(self.settings_form)
         regions.textEdited.connect(self.schedule_save)
@@ -938,7 +887,7 @@ class Window(QMainWindow):
 
     def load_catalog_source(self):
         try:
-            defaults = self.install_root / SOURCE_FILENAME if self.install_root else None
+            defaults = self.defaults_dir / SOURCE_FILENAME if self.defaults_dir else None
             self.catalog_source = load_catalog_source(self.source_file, defaults)
             self.reload_ai_config()
         except (VPNError, OSError) as error:
@@ -982,6 +931,9 @@ class Window(QMainWindow):
         if self.config_file.exists():
             try:
                 saved = json.loads(self.config_file.read_text(encoding="utf-8"))
+                theme = saved.get("theme")
+                if isinstance(theme, str) and theme in self.theme_buttons:
+                    self.theme_mode = theme
                 page_hash = saved.get("page_password_hash", "")
                 if isinstance(page_hash, str):
                     self.page_hash = page_hash
@@ -1000,6 +952,7 @@ class Window(QMainWindow):
                 self.events.line("部分设置无法读取，已使用默认值")
         self.apply_fields(data)
         self.saved = data
+        self.refresh_theme(QApplication.styleHints().colorScheme())
 
     def apply_fields(self, data):
         self.settings_loading = True
@@ -1034,6 +987,7 @@ class Window(QMainWindow):
         if hasattr(self, "saved") and any(data[k] != self.saved[k] for k in ("catalog", "password", "hours")):
             self.next_sync = 0
         stored = data.copy()
+        stored["theme"] = self.theme_mode
         stored.pop("catalog")
         stored["endpoint_presets"] = True
         stored["page_password_hash"] = self.page_hash
@@ -1214,12 +1168,12 @@ class Window(QMainWindow):
         if ai_config is not None and ai_config != (self.ai_key, self.ai_model):
             try:
                 save_ai_config(self.config_file.parent, self.catalog_source.identity(), *ai_config)
-                self.ai_key, self.ai_model = ai_config
-                if self.catalog_stack.currentIndex() == 1:
-                    self.catalog_editor.ai_key.setText(self.ai_key)
-                    self.catalog_editor.ai_model.set_address(self.ai_model)
             except Exception:
                 self.events.line("无法安全保存 VXP 中的 AI 凭据")
+            self.ai_key, self.ai_model = ai_config
+            if self.catalog_stack.currentIndex() == 1:
+                self.catalog_editor.ai_key.setText(self.ai_key)
+                self.catalog_editor.ai_model.set_address(self.ai_model)
         if imported and not self.saved.get("proxy_settings_locked"):
             self.saved = dict(self.saved, **imported)
             self.apply_fields(self.saved)
@@ -1447,6 +1401,7 @@ class Window(QMainWindow):
         if action == "update":
             try:
                 subprocess.Popen([sys.executable, "--apply-update", str(os.getpid())],
+                                 env=None if WINDOWS else dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
                                  cwd=Path(sys.executable).parent)
             except OSError as err:
                 self.show_window()
@@ -1458,7 +1413,12 @@ class Window(QMainWindow):
             self.tray.hide()
         if self.ai_dialog is not None:
             self.ai_dialog.hide()
-        QApplication.instance().quit()
+        # An explicit exit has already restored the network. On Unix, quit()
+        # re-enters closeEvent, which intentionally hides or minimizes instead.
+        if WINDOWS:
+            QApplication.instance().quit()
+        else:
+            QApplication.instance().exit(0)
 
     @Slot()
     def resume_exit_after_ai(self):
@@ -1537,7 +1497,7 @@ def migrate_data(data_dir):
 
 def run_window(app, data_dir, *, check_startup=False, install_root=None, health=None, update_failure=None):
     lock_dir = data_dir if check_startup else LEGACY_DATA
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     channel = "VPN-X-" + hashlib.sha256(str(lock_dir).lower().encode()).hexdigest()[:24]
     lock = QLockFile(str(lock_dir / "vpn-x.lock"))
     lock.setStaleLockTime(0)
@@ -1549,7 +1509,8 @@ def run_window(app, data_dir, *, check_startup=False, install_root=None, health=
         if not check_startup:
             try:
                 data_dir.mkdir(exist_ok=True, parents=True)
-                migrate_data(data_dir)
+                if WINDOWS:
+                    migrate_data(data_dir)
             except (OSError, VPNError) as err:
                 if not health:
                     QMessageBox.warning(None, "VPN-X", f"无法写入数据目录：{err}")
@@ -1559,6 +1520,11 @@ def run_window(app, data_dir, *, check_startup=False, install_root=None, health=
         server = QLocalServer(window)
         server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         if not check_startup:
+            if not WINDOWS:
+                shortcut = QShortcut(QKeySequence.StandardKey.Quit, window)
+                shortcut.activated.connect(window.request_exit)
+                for kind in (signal.SIGINT, signal.SIGTERM):
+                    signal.signal(kind, lambda *_: QTimer.singleShot(0, window.request_exit))
             QLocalServer.removeServer(channel)
             server.listen(channel)
             def reopen():
@@ -1568,20 +1534,24 @@ def run_window(app, data_dir, *, check_startup=False, install_root=None, health=
                 window.show_window()
             server.newConnection.connect(reopen)
             def session_end(manager):
-                # Do not block Windows waiting on a network task. The DPAPI journal remains
-                # available for crash recovery on the next launch if cleanup cannot finish.
+                # A pending recovery journal is retried on the next launch.
                 if not window.job:
                     try:
                         window.engine.close()
                     except Exception:
                         pass
             app.commitDataRequest.connect(session_end)
+            if not WINDOWS:
+                app.aboutToQuit.connect(lambda: session_end(None))
         if check_startup:
             window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
             QTimer.singleShot(0, lambda: app.exit(0))
         elif health:
             QTimer.singleShot(0, lambda: atomic(health, b"ready"))
         elif update_failure:
+            if not WINDOWS:
+                window.next_update = time.time() + 86400
+                window.persist_edits()
             window.events.line(f"软件更新失败 · {update_failure}")
 
             def show_update_failure():
@@ -1601,12 +1571,23 @@ def run_window(app, data_dir, *, check_startup=False, install_root=None, health=
 
 
 def main():
-    root = updates.installed_root()
     args = sys.argv[1:]
+    if not WINDOWS:
+        if args[:1] == ["--check-update"]:
+            return updates.check_update_identity(args[1:])
+        if args not in (["--check-startup"], ["--check-clash"]):
+            forwarded = updates.forward_installed(args)
+            if forwarded is not None:
+                return forwarded
+    root = updates.installed_root()
     if len(args) == 2 and args[0] == "--apply-update" and root and args[1].isdigit():
         def notify_failure(detail):
-            ctypes.windll.user32.MessageBoxW(None, f"{detail}\n\n请关闭 VPN-X 后从开始菜单重新打开。",
-                                              "软件更新失败", 0x10030)
+            if WINDOWS:
+                ctypes.windll.user32.MessageBoxW(None, f"{detail}\n\n请关闭 VPN-X 后从开始菜单重新打开。",
+                                                  "软件更新失败", 0x10030)
+            else:
+                app = QApplication(sys.argv)
+                QMessageBox.warning(None, "软件更新失败", detail)
 
         return updates.apply_pending(root, int(args[1]), notify_failure)
     if sys.argv[1:] == ["--check-clash"]:
@@ -1615,21 +1596,19 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
-    assets = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    logo = assets / "logo.ico"
+    logo = ASSETS / "logo.ico"
     icon = QIcon(str(logo)) if getattr(sys, "frozen", False) else application_icon(logo)
     app.setWindowIcon(icon)
     app.setStyle("Fusion")
-    app.setPalette(light_palette())
-    app.setFont(QFont("Microsoft YaHei UI", 10))
-    app.setStyleSheet(STYLE)
+    if WINDOWS:
+        app.setFont(QFont("Microsoft YaHei UI", 10))
     if sys.argv[1:] == ["--check-startup"]:
         if icon.pixmap(32, 32).isNull() or not GUIDE.is_file():
             return 1
         # Exercise the real lock and window startup with isolated settings and no background jobs.
         with TemporaryDirectory(prefix="vpnx-startup-") as folder:
             return run_window(app, Path(folder), check_startup=True)
-    if not ctypes.windll.shell32.IsUserAnAdmin():
+    if WINDOWS and not ctypes.windll.shell32.IsUserAnAdmin():
         target = sys.executable
         args = sys.argv[1:] if getattr(sys, "frozen", False) else [str(Path(__file__).resolve()), *sys.argv[1:]]
         launch = ctypes.windll.shell32.ShellExecuteW
@@ -1644,7 +1623,7 @@ def main():
         health = root / "updates" / ("health-" + args[1])
     if root and args[:1] == ["--update-failed"]:
         update_failure = args[1] if len(args) == 2 and args[1] else "旧版更新程序未记录失败原因。"
-    return run_window(app, LEGACY_DATA if root else DATA, install_root=root, health=health,
+    return run_window(app, USER_DATA if root or not WINDOWS else DATA, install_root=root, health=health,
                       update_failure=update_failure)
 
 

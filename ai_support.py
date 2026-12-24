@@ -18,7 +18,7 @@ GUIDE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "vpnx-
 
 
 def key_file(data_dir):
-    return data_dir / "ai-key.json.dpapi"
+    return data_dir / ("ai-key.json.dpapi" if sys.platform == "win32" else "ai-key.json.enc")
 
 
 def load_ai_config(data_dir, source_id):

@@ -3,5 +3,6 @@ cryptography>=44,<49
 requests>=2.32.4,<3
 httpx>=0.28,<1
 PyYAML>=6.0.2,<7
-pywin32>=308
+pywin32>=308; sys_platform == "win32"
+keyring>=25,<26; sys_platform == "darwin" or sys_platform == "linux"
 regex>=2025.7

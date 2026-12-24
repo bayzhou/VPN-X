@@ -1,4 +1,4 @@
-"""Windows integration test using local HTTP nodes and an isolated real Mihomo."""
+"""End-to-end workflow with local HTTP nodes and an isolated real Mihomo."""
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import automation
 from catalog import (CatalogDownloadError, CatalogSource, Node, Profile, Vendor, decode_catalog, decrypt,
@@ -61,6 +61,22 @@ def outbound(code, hits=None, latency=0):
 
 
 class Workflow(unittest.TestCase):
+    def test_mixed_listeners_skip_tcp_ports_with_unavailable_udp(self):
+        first_udp = MagicMock()
+        first_udp.__enter__.return_value.bind.side_effect = OSError("UDP port reserved")
+        real_socket = socket.socket
+
+        def open_socket(*args):
+            if args == (socket.AF_INET, socket.SOCK_DGRAM) and not first_udp.__enter__.called:
+                return first_udp
+            return real_socket(*args)
+
+        with patch.object(socket, "socket", side_effect=open_socket):
+            ports = verge.free_ports(2, mixed=True)
+        self.assertEqual(len(set(ports)), 2)
+        self.assertNotIn(first_udp.__enter__.return_value.bind.call_args.args[0][1], ports)
+        first_udp.__exit__.assert_called_once()
+
     def test_background_refresh_distinguishes_catalog_membership_from_failed_fetches(self):
         engine = automation.Engine(lambda *_: None)
         a, b, c = [Vendor(name, f"https://{name}.example/subscribe") for name in "abc"]
@@ -338,6 +354,7 @@ class Workflow(unittest.TestCase):
                     automation.Engine(lambda *_: None).refresh(dict(automation.DEFAULTS, **source.settings()))
                 request.assert_not_called()
 
+    @unittest.skipUnless(verge.WINDOWS, "Windows Clash Verge installation")
     def test_requires_clash_directory_even_when_another_copy_exists(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -359,6 +376,23 @@ class Workflow(unittest.TestCase):
                 local.with_name("verge-mihomo.exe").touch()
                 self.assertEqual(verge.find_verge(), local)
                 self.assertEqual(verge.ensure_verge(lambda *_: None), local)
+
+    @unittest.skipIf(verge.WINDOWS, "Unix executable permissions")
+    def test_unix_requires_private_executable_in_clash(self):
+        with TemporaryDirectory() as folder, patch.object(verge, "DATA", Path(folder)):
+            local = Path(folder) / "clash" / "mihomo"
+            local.parent.mkdir()
+            other = Path(folder) / "mihomo"
+            other.touch(mode=0o700)
+            local.symlink_to(other)
+            with self.assertRaises(VPNError):
+                verge.find_verge()
+            local.unlink()
+            local.touch(mode=0o600)
+            with self.assertRaises(VPNError):
+                verge.find_verge()
+            local.chmod(0o700)
+            self.assertEqual(verge.find_verge(), local)
 
     def test_catalog_rank_failover_and_restore(self):
         provider = "https://vendor.example/subscription"
@@ -383,7 +417,8 @@ class Workflow(unittest.TestCase):
             local = tmp / "clash"
             local.mkdir()
             shutil.copy2(exe, local / exe.name)
-            shutil.copy2(exe.with_name("verge-mihomo.exe"), local / "verge-mihomo.exe")
+            if verge.WINDOWS:
+                shutil.copy2(exe.with_name("verge-mihomo.exe"), local / "verge-mihomo.exe")
             (local / "resources").mkdir()
             geo_assets = [name for name in verge.GEO_ASSETS if (exe.parent / "resources" / name).is_file()]
             for name in geo_assets:
@@ -397,7 +432,7 @@ class Workflow(unittest.TestCase):
             later_group = stack.enter_context(outbound(200, later_group_hits))
             logs = []
             progress = []
-            engine = automation.Engine(logs.append, lambda *values: progress.append(values))
+            engine = automation.Engine(logs.append, lambda *values: progress.append(values), data_dir=tmp)
             stack.callback(engine.own.stop_headless)
             before = [1, "previous", "*.legacy.example", ""]
             windows = before[:]
@@ -408,7 +443,16 @@ class Workflow(unittest.TestCase):
                     return windows[:]
                 windows[:] = values
 
-            stack.enter_context(patch.object(verge, "win_proxy", win_proxy))
+            if verge.WINDOWS:
+                stack.enter_context(patch.object(verge, "win_proxy", win_proxy))
+            else:
+                def prepare(port, direct, *, enable):
+                    self.assertTrue(enable)
+                    return win_proxy(), [3, f"127.0.0.1:{port}", verge.proxy_bypass(before[2], direct), ""]
+
+                stack.enter_context(patch.object(verge.unix_proxy, "prepare_proxy", prepare))
+                stack.enter_context(patch.object(verge.unix_proxy, "set_proxy", lambda old, new: win_proxy(new)))
+                stack.enter_context(patch.object(verge.unix_proxy, "restore_proxy", lambda old, new: win_proxy(old)))
             real_request = automation.request_data
             subscription = f"""
 proxies:

@@ -1,11 +1,10 @@
-"""Signed Windows updates. Keep the previous version until the new one is healthy."""
+"""Signed downloads and platform-specific installation with startup checks."""
 from contextlib import contextmanager
 from dataclasses import dataclass
 import base64
 import errno
 import hashlib
 import json
-import msvcrt
 import os
 from pathlib import Path
 import re
@@ -15,18 +14,24 @@ import stat
 import subprocess
 import sys
 import time
-import winreg
 from zipfile import BadZipFile, ZipFile
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-import pywintypes
 import requests
-import win32api
-import win32event
 
 from app_info import APP_VERSION, EXE_NAME
 from catalog import VPNError, atomic, url
+from platform_paths import ARCH, USER_DATA, WINDOWS
+
+if WINDOWS:
+    import msvcrt
+    import winreg
+    import pywintypes
+    import win32api
+    import win32event
+else:
+    import fcntl
 
 NO_WINDOW = 0x08000000
 MAX_PACKAGE = 768 * 1024**2
@@ -42,6 +47,8 @@ def version(text):
 
 
 def installed_root(exe=None):
+    if not WINDOWS:
+        return USER_DATA if getattr(sys, "frozen", False) else None
     if exe is None and not getattr(sys, "frozen", False):
         return None
     folder = Path(exe or sys.executable).resolve().parent
@@ -60,6 +67,8 @@ def installed_root(exe=None):
 
 
 def current_version(root):
+    if not WINDOWS:
+        return APP_VERSION
     value = (root / "current-version.txt").read_text(encoding="ascii").strip()
     version(value)
     return value
@@ -98,12 +107,18 @@ class Manifest:
     size: int
     sha256: str
     url: str
+    platform: str = "win32"
+    arch: str = ""
+    executable_sha256: str = ""
 
 
 def verify_manifest(raw, public_key):
     try:
         record = json.loads(raw)
-        if not isinstance(record, dict) or set(record) != {"version", "size", "sha256", "url", "signature"}:
+        fields = {"version", "size", "sha256", "url", "signature"}
+        if not WINDOWS:
+            fields.update(("platform", "arch", "executable_sha256"))
+        if not isinstance(record, dict) or set(record) != fields:
             raise ValueError
         signature = base64.b64decode(record.pop("signature"), validate=True)
         Ed25519PublicKey.from_public_bytes(public_key).verify(signature, signing_bytes(record))
@@ -114,6 +129,11 @@ def verify_manifest(raw, public_key):
             raise ValueError
         if not re.fullmatch(r"[a-f0-9]{64}", item.sha256):
             raise ValueError
+        if not WINDOWS:
+            if (item.platform, item.arch) != (sys.platform, ARCH):
+                raise VPNError("更新清单与当前系统或处理器架构不匹配")
+            if not re.fullmatch(r"[a-f0-9]{64}", item.executable_sha256):
+                raise ValueError
     except (InvalidSignature, KeyError, TypeError, ValueError, RecursionError) as err:
         raise VPNError("更新清单格式无效或签名校验失败") from err
     return item
@@ -127,6 +147,21 @@ def trust_key():
     except (OSError, AttributeError):
         pass
     raise VPNError("此安装包未内置更新公钥，无法验证在线更新")
+
+
+def check_update_identity(args):
+    """Run inside a staged Unix executable before activation."""
+    try:
+        return 0 if args == [APP_VERSION, sys.platform, ARCH, trust_key().hex()] else 1
+    except VPNError:
+        return 1
+
+
+def forward_installed(args):
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        from unix_updates import forward_mac
+        return forward_mac(USER_DATA, args)
+    return None
 
 
 def package_matches(path, manifest):
@@ -168,6 +203,8 @@ def failure_detail(error):
     if isinstance(error, OSError):
         if error.errno == errno.ENOSPC:
             return "磁盘空间不足"
+        if error.errno == errno.EROFS:
+            return "安装位置只读，请将应用移到可写目录"
         return f"读写文件或目录失败（错误码 {error.errno}）" if error.errno else "读写文件或目录失败"
     return f"发生异常（{type(error).__name__}）"
 
@@ -201,7 +238,6 @@ def _download(address, out, maximum, progress, cancelled):
 
 def check(root, address, progress, cancelled=lambda: None):
     import io
-    # Protected by Program Files permissions on a normal installation. Never execute from a user temp folder.
     cache = root / "updates"
     stage = "读取更新公钥"
     try:
@@ -214,9 +250,18 @@ def check(root, address, progress, cancelled=lambda: None):
         item = verify_manifest(raw, key)
         if version(item.version) <= version(APP_VERSION):
             return None
+        if sys.platform == "linux":
+            stage = "检查安装目录"
+            if not os.access(Path(sys.executable).resolve().parent, os.W_OK):
+                raise VPNError("安装目录只读，请将应用移到可写目录后再更新")
         stage = "打开更新缓存"
         with install_lock(root):
-            cache.mkdir(exist_ok=True)
+            if WINDOWS:
+                cache.mkdir(exist_ok=True)
+            else:
+                cache.mkdir(mode=0o700, exist_ok=True)
+                if cache.is_symlink():
+                    raise VPNError("更新缓存目录不能使用符号链接")
             archive = cache / "update.zip"
             if not package_matches(archive, item):
                 part = cache / f"{secrets.token_hex(12)}.part"
@@ -228,7 +273,7 @@ def check(root, address, progress, cancelled=lambda: None):
                     stage = "校验更新包"
                     if not package_matches(part, item):
                         raise VPNError("更新包 SHA-256 校验失败")
-                    archive_files(part)
+                    archive_files(part, item)
                     stage = "保存更新包"
                     (cache / "manifest.json").unlink(missing_ok=True)
                     os.replace(part, archive)
@@ -236,7 +281,7 @@ def check(root, address, progress, cancelled=lambda: None):
                     part.unlink(missing_ok=True)
             else:
                 stage = "校验已下载的更新包"
-                archive_files(archive)
+                archive_files(archive, item)
             stage = "保存更新清单"
             atomic(cache / "manifest.json", raw)
         return item
@@ -244,7 +289,12 @@ def check(root, address, progress, cancelled=lambda: None):
         raise VPNError(f"{stage}失败：{failure_detail(err)}") from err
 
 
-def archive_files(archive):
+def archive_files(archive, manifest=None):
+    if not WINDOWS:
+        from unix_updates import validate_archive
+        with ZipFile(archive) as bundle:
+            validate_archive(bundle, manifest)
+            return set(bundle.namelist())
     files, paths, names = set(), {}, set()
     total = 0
     with ZipFile(archive) as bundle:
@@ -342,6 +392,10 @@ def check_runtime(content, item, key):
 @contextmanager
 def install_lock(root):
     with (root / "update.lock").open("a+b") as stream:
+        if not WINDOWS:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield  # Closing the stream releases flock, including on exceptions.
+            return
         stream.seek(0)
         msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
         try:
@@ -385,7 +439,7 @@ def remove_installed_package(root, release, log):
     manifest = cache / "manifest.json"
     archive = cache / "update.zip"
     try:
-        if cache.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if cache.is_symlink() or (WINDOWS and cache.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             return
     except FileNotFoundError:
         return
@@ -413,7 +467,8 @@ def remove_installed_package(root, release, log):
 def maintain_installation(root, release, log):
     """Wait for the update commit, then maintain the installed version in the background."""
     deadline = time.monotonic() + 30
-    synced = versions_cleaned = package_cleaned = False
+    synced = versions_cleaned = not WINDOWS
+    package_cleaned = False
     while True:
         try:
             with install_lock(root):
@@ -445,6 +500,9 @@ def maintain_installation(root, release, log):
 
 
 def apply_pending(root, parent, notify_failure):
+    if not WINDOWS:
+        from unix_updates import apply
+        return apply(root, parent, notify_failure)
     old = version_exe(root, APP_VERSION)
     stage = "等待原版本退出"
     can_restart = False

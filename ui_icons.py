@@ -3,7 +3,7 @@ from pathlib import Path
 from struct import pack, unpack_from
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRect, QRectF, Qt
-from PySide6.QtGui import QIcon, QIconEngine, QImage, QPainter, QPixmap, qAlpha
+from PySide6.QtGui import QGuiApplication, QIcon, QIconEngine, QImage, QPainter, QPalette, QPixmap, qAlpha
 from PySide6.QtSvg import QSvgRenderer
 
 
@@ -63,6 +63,11 @@ def write_application_icon(source, output):
 
 
 PATHS = {
+    "chevronDown": '<path d="m5.5 9 6.5 6.5L18.5 9"/>',
+    "chevronUp": '<path d="m5.5 15 6.5-6.5 6.5 6.5"/>',
+    "system": '<rect x="2.75" y="4" width="18.5" height="12.5" rx="2.25"/><path d="M12 16.5V20M8 20h8"/>',
+    "light": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5M17.5 17.5 19 19M5 19l1.5-1.5M17.5 6.5 19 5"/>',
+    "dark": '<path d="M20.5 14a8.8 8.8 0 0 1-10.4-10.5A8.8 8.8 0 1 0 20.5 14Z"/>',
     "search": '<circle cx="10.8" cy="10.8" r="5.8"/><path d="m15 15 4.2 4.2"/>',
     "proxy": '<rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M6 12h3l2-4 2.4 8 2-4H18"/>',
     "settings": '<path d="M4 6h3m4 0h9M4 12h9m4 0h3M4 18h5m4 0h7"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/>',
@@ -85,7 +90,10 @@ class StrokeIcon(QIconEngine):
         return StrokeIcon(self.name, self.inverse)
 
     def paint(self, painter, rect, mode, state):
-        ink = "#767676" if mode == QIcon.Mode.Disabled else ("#ffffff" if self.inverse else "#262626")
+        palette = QGuiApplication.palette()
+        group = QPalette.ColorGroup.Disabled if mode == QIcon.Mode.Disabled else QPalette.ColorGroup.Active
+        role = QPalette.ColorRole.Window if self.inverse else QPalette.ColorRole.ButtonText
+        ink = palette.color(group, role).name()
         source = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
                   f'<g fill="none" stroke="{ink}" stroke-width="1.8" stroke-linecap="round" '
                   f'stroke-linejoin="round">{PATHS[self.name]}</g></svg>')

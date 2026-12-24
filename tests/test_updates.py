@@ -1,24 +1,29 @@
 import base64
 import hashlib
 import json
-import winreg
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-import pywintypes
 import requests
-import win32con
-import win32file
 
 from app_info import APP_VERSION, EXE_NAME
 from automation import Engine
 from catalog import CatalogSource, VPNError, load_catalog_source
 import updates
+
+if sys.platform == "win32":
+    import pywintypes
+    import win32con
+    import win32file
+    import winreg
+
+windows_only = unittest.skipUnless(sys.platform == "win32", "Windows installation and update format")
 
 
 class Updates(unittest.TestCase):
@@ -75,6 +80,7 @@ class Updates(unittest.TestCase):
             engine.retry(operation, "test")
         self.assertEqual([c.args for c in operation.call_args_list], [(0,), (1,), (2,)])
 
+    @windows_only
     def test_manifest_rejects_tampering_and_zip_rejects_dangerous_entries(self):
         path = self.root / "test.zip"
         record = self.package(path)
@@ -89,6 +95,7 @@ class Updates(unittest.TestCase):
                 self.package(path, extra)
                 updates.archive_files(path)
 
+    @windows_only
     def test_download_verified_once_and_reused(self):
         test_zip = self.root / "incoming.zip"
         manifest = self.package(test_zip)
@@ -109,6 +116,7 @@ class Updates(unittest.TestCase):
             with self.assertRaisesRegex(VPNError, "^下载更新清单失败：连接或下载超时$"):
                 updates.check(self.root, address, lambda *_: None)
 
+    @windows_only
     def test_windows_app_version_preserves_the_localized_name(self):
         (self.root / "current-version.txt").write_text("99.1\n", encoding="ascii")
         for before, after in (("VPN-X 版本 1.4", "VPN-X 版本 99.1"),
@@ -139,6 +147,7 @@ class Updates(unittest.TestCase):
                         updates.sync_windows_app_version(self.root, "99.1")
                     write.assert_not_called()
 
+    @windows_only
     def test_startup_cleans_only_older_versions_after_commit_and_retries_busy_files(self):
         releases = ("1.3", "1.4", "1.5", "1.6")
         paths = {release: updates.version_exe(self.root, release) for release in releases}
@@ -185,6 +194,7 @@ class Updates(unittest.TestCase):
         self.assertEqual(config.read_text(), "{}")
         self.assertCountEqual(logs, ["已清理旧版本 V1.3", "已清理旧版本 V1.4"])
 
+    @windows_only
     def test_switch_commits_on_healthy_start_and_keeps_old_on_failure(self):
         for healthy, registry_error in ((False, False), (True, False), (True, True)):
             with self.subTest(healthy=healthy, registry_error=registry_error), TemporaryDirectory() as tmp:
@@ -251,6 +261,7 @@ class Updates(unittest.TestCase):
                 self.assertEqual(archive.exists(), not healthy)
                 self.assertEqual((cache / "manifest.json").exists(), not healthy)
 
+    @windows_only
     def test_can_install_files_when_windows_blocks_staged_directory_rename(self):
         staging = self.root / "staging"
         staging.mkdir()
@@ -276,6 +287,7 @@ class Updates(unittest.TestCase):
         finally:
             lock.Close()
 
+    @windows_only
     def test_failed_rollback_launch_still_reports_the_original_failure(self):
         marker = self.root / "current-version.txt"
         marker.write_text(APP_VERSION, encoding="ascii")

@@ -5,6 +5,7 @@ from getpass import getpass
 import hashlib
 import json
 from pathlib import Path
+from zipfile import ZipFile
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -15,14 +16,20 @@ from updates import MAX_PACKAGE, archive_files, signing_bytes, version
 
 
 def signed_manifest(key, archive, address, release):
-    archive_files(archive)
     size = archive.stat().st_size
     if not 1 <= size <= MAX_PACKAGE:
         raise ValueError("Update archive exceeds the download limit")
     version(release)
+    with ZipFile(archive) as bundle:
+        if "VPN-X/target.json" in bundle.namelist():
+            from unix_updates import signing_metadata
+            target = signing_metadata(bundle, release)
+        else:
+            archive_files(archive)
+            target = {}
     with archive.open("rb") as stream:
         record = dict(version=release, url=url(address, https=True), size=size,
-                      sha256=hashlib.file_digest(stream, "sha256").hexdigest())
+                      sha256=hashlib.file_digest(stream, "sha256").hexdigest(), **target)
     record["signature"] = base64.b64encode(key.sign(signing_bytes(record))).decode("ascii")
     return (json.dumps(record, indent=2) + "\n").encode("utf-8")
 

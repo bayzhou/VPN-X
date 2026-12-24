@@ -1,170 +1,12 @@
-"""Application title bar and Windows window decorations."""
-from ctypes import byref, c_long, c_short, c_void_p, sizeof, windll, wintypes
+"""Shared title bar with platform-specific window decorations."""
+import sys
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt
+from PySide6.QtGui import QGuiApplication, QKeySequence, QPainter, QPainterPath, QPen, QRegion, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QToolButton, QWidget
-import pywintypes
-import win32api
-import win32con
-import win32gui
 
 from app_info import APP_NAME
 from ui_icons import stroke_icon
-
-
-FRAME_RADIUS = 14
-FRAME_BORDER = 0xD8D8D8
-DWMWA_NCRENDERING_POLICY = 2
-DWMWA_BORDER_COLOR = 34
-DWMNCRP_DISABLED = 1
-DWMWA_COLOR_NONE = 0xFFFFFFFE
-SHADOW_SPREAD = 12
-SHADOW_OFFSET = 3
-SHADOW_MARGIN = SHADOW_SPREAD + SHADOW_OFFSET + 1
-
-dwm = windll.dwmapi
-dwm.DwmSetWindowAttribute.argtypes = (wintypes.HWND, wintypes.DWORD, c_void_p, wintypes.DWORD)
-dwm.DwmSetWindowAttribute.restype = c_long
-
-
-def set_dwm_value(hwnd, attribute, value):
-    setting = wintypes.DWORD(value)
-    dwm.DwmSetWindowAttribute(hwnd, attribute, byref(setting), sizeof(setting))
-
-
-def set_resize_frame(hwnd, full_screen):
-    style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
-    desired = style & ~(win32con.WS_CAPTION | win32con.WS_THICKFRAME)
-    if not full_screen:
-        desired |= win32con.WS_THICKFRAME  # Keep native edge resizing and snapping.
-    if desired != style:
-        win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, desired)
-        win32gui.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
-                             win32con.SWP_FRAMECHANGED | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE |
-                             win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
-
-
-class WindowShadow(QWidget):
-    def __init__(self, owner):
-        flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint |
-                 Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus)
-        super().__init__(owner, flags)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.owner_bounds = QRectF()
-
-    def follow(self, window):
-        frame = QRect(window.mapToGlobal(QPoint(0, 0)), window.size())
-        self.setGeometry(frame.adjusted(-SHADOW_MARGIN, -SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN))
-        if not self.isVisible():
-            self.show()
-        left, top, right, bottom = win32gui.GetWindowRect(int(window.winId()))
-        shadow_left, shadow_top, _, _ = win32gui.GetWindowRect(int(self.winId()))
-        scale = self.devicePixelRatioF()
-        bounds = QRectF((left - shadow_left) / scale, (top - shadow_top) / scale,
-                        (right - left) / scale, (bottom - top) / scale)
-        if bounds != self.owner_bounds:
-            self.owner_bounds = bounds
-            self.update()
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
-            if self.owner_bounds.isEmpty():
-                return
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            frame = self.owner_bounds
-            # The owned shadow window sits above its owner. Leave the body and outline transparent.
-            cutout = QPainterPath()
-            cutout.addRect(QRectF(self.rect()))
-            cutout.addRoundedRect(frame.adjusted(-0.25, -0.25, 0.25, 0.25), FRAME_RADIUS, FRAME_RADIUS)
-            painter.setClipPath(cutout)
-            source = frame.translated(0, SHADOW_OFFSET)
-            for spread in range(SHADOW_SPREAD, 0, -1):
-                strength = max(1, 7 * (SHADOW_SPREAD - spread + 1) // SHADOW_SPREAD)
-                painter.setBrush(QColor(0, 0, 0, strength))
-                radius = FRAME_RADIUS + spread
-                painter.drawRoundedRect(source.adjusted(-spread, -spread, spread, spread), radius, radius)
-
-
-class WindowDecoration(QWidget):
-    """Keep the native clipping region, outline, and shadow aligned."""
-
-    def __init__(self, window):
-        super().__init__(window)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.hwnd = None
-        self.region_shape = None
-        self.shadow = WindowShadow(window)
-        self.hide()
-        window.installEventFilter(self)
-
-    def eventFilter(self, obj, event):
-        if obj is self.parentWidget() and QGuiApplication.platformName() == "windows":
-            kind = event.type()
-            if kind == QEvent.Type.WinIdChange:
-                hwnd = obj.effectiveWinId()
-                if hwnd:
-                    self.configure_frame(obj, hwnd)
-                else:
-                    self.hwnd = None
-            elif kind == QEvent.Type.Hide or (kind == QEvent.Type.WindowStateChange and obj.isMinimized()):
-                self.shadow.hide()
-            elif kind == QEvent.Type.Move and self.shadow.isVisible():
-                self.shadow.follow(obj)
-            elif (kind in (QEvent.Type.Show, QEvent.Type.Resize, QEvent.Type.WindowStateChange,
-                           QEvent.Type.DevicePixelRatioChange) and obj.isVisible() and not obj.isMinimized()):
-                self.refresh_frame(obj)
-        return super().eventFilter(obj, event)
-
-    def configure_frame(self, window, hwnd):
-        if hwnd != self.hwnd:
-            self.hwnd = hwnd
-            self.region_shape = None
-            set_dwm_value(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)
-            set_dwm_value(hwnd, DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED)
-        set_resize_frame(hwnd, window.isFullScreen())
-
-    def refresh_frame(self, window):
-        hwnd = int(window.winId())
-        self.configure_frame(window, hwnd)
-        if window.isMaximized() or window.isFullScreen():
-            self.shadow.hide()
-            if self.region_shape is not None:
-                win32gui.SetWindowRgn(hwnd, 0, True)
-                self.region_shape = None
-            self.hide()
-            return
-
-        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        shape = (right - left + 1, bottom - top + 1, round(2 * FRAME_RADIUS * window.devicePixelRatioF()))
-        if shape != self.region_shape:
-            width, height, diameter = shape
-            region = win32gui.CreateRoundRectRgn(0, 0, width, height, diameter, diameter)
-            try:
-                win32gui.SetWindowRgn(hwnd, region, True)
-            except pywintypes.error:
-                win32gui.DeleteObject(region)
-                return
-            self.region_shape = shape  # Windows owns the region after SetWindowRgn succeeds.
-        self.setGeometry(window.rect())
-        self.raise_()
-        self.show()
-        if not window.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
-            self.shadow.follow(window)
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QPen(QColor.fromRgb(FRAME_BORDER), 1))
-            frame = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-            # Inset the stroke by half its width to follow the window's clipping edge.
-            radius = FRAME_RADIUS - 0.5
-            painter.drawRoundedRect(frame, radius, radius)
 
 
 class AppLogo(QWidget):
@@ -227,52 +69,124 @@ class TitleBar(QWidget):
         return self.rect().contains(point) and not isinstance(self.childAt(point), QToolButton)
 
 
-def window_frame_result(window, title_bar, event_type, address):
-    if event_type != b"windows_generic_MSG":
+class QtWindowDecoration(QWidget):
+    """Use compositor-managed move, resize and shadow on macOS and Linux."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.setMouseTracking(True)
+        self.drag_offset = None
+        self.resize_start = None
+        self.radius = 14 if QGuiApplication.platformName() in ("cocoa", "xcb") else 0
+        window.installEventFilter(self)
+        window.title_bar.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        window = self.parentWidget()
+        kind = event.type()
+        if obj is window:
+            if kind in (QEvent.Type.Show, QEvent.Type.Resize, QEvent.Type.WindowStateChange):
+                self.refresh_frame(window)
+        elif kind == QEvent.Type.MouseButtonRelease:
+            self.drag_offset = None
+        elif kind == QEvent.Type.MouseMove and self.drag_offset is not None:
+            if event.buttons() & Qt.MouseButton.LeftButton:
+                window.move(event.globalPosition().toPoint() - self.drag_offset)
+                return True
+        elif (kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+              and event.button() == Qt.MouseButton.LeftButton and not window.isFullScreen()
+              and obj.can_drag_at(event.position().toPoint())):
+            if kind == QEvent.Type.MouseButtonDblClick:
+                self.drag_offset = None
+                if window.isMaximized():
+                    window.showNormal()
+                else:
+                    window.showMaximized()
+            elif not window.windowHandle().startSystemMove() and not window.isMaximized():
+                self.drag_offset = event.globalPosition().toPoint() - window.frameGeometry().topLeft()
+            return True
+        return super().eventFilter(obj, event)
+
+    def refresh_frame(self, window):
+        if window.isFullScreen() or window.isMaximized():
+            self.resize_start = None
+            if self.radius:
+                window.clearMask()
+            self.hide()
+            return
+        self.setGeometry(window.rect())
+        if self.radius:
+            outline = QPainterPath()
+            outline.addRoundedRect(QRectF(self.rect()), self.radius, self.radius)
+            window.setMask(QRegion(outline.toFillPolygon().toPolygon()))
+        # Only intercept pointer events in a narrow band around the content.
+        self.setMask(QRegion(self.rect()).subtracted(QRegion(self.rect().adjusted(6, 6, -6, -6))))
+        self.raise_()
+        self.show()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(self.palette().mid(), 1))
+            frame = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            painter.drawRoundedRect(frame, self.radius, self.radius)
+
+    def edges_at(self, pos):
+        edges = Qt.Edge(0)
+        if pos.x() < 14:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - 14:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() < 14:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - 14:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        window = self.parentWidget()
+        edges = self.edges_at(event.position())
+        if not window.windowHandle().startSystemResize(edges):
+            # Cocoa and some X11 window managers lack interactive system resizing.
+            self.resize_start = edges, event.globalPosition().toPoint(), window.geometry()
+
+    def mouseReleaseEvent(self, event):
+        self.resize_start = None
+
+    def mouseMoveEvent(self, event):
+        if self.resize_start and event.buttons() & Qt.MouseButton.LeftButton:
+            edges, start, original = self.resize_start
+            delta = event.globalPosition().toPoint() - start
+            window = self.parentWidget()
+            rect = original.adjusted(delta.x() if edges & Qt.Edge.LeftEdge else 0,
+                                     delta.y() if edges & Qt.Edge.TopEdge else 0,
+                                     delta.x() if edges & Qt.Edge.RightEdge else 0,
+                                     delta.y() if edges & Qt.Edge.BottomEdge else 0)
+            rect.setSize(rect.size().expandedTo(window.minimumSize()).boundedTo(window.maximumSize()))
+            if edges & Qt.Edge.LeftEdge:
+                rect.moveRight(original.right())
+            if edges & Qt.Edge.TopEdge:
+                rect.moveBottom(original.bottom())
+            window.setGeometry(rect)
+            return
+
+        edges = self.edges_at(event.position())
+        if edges in (Qt.Edge.LeftEdge, Qt.Edge.RightEdge):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif edges in (Qt.Edge.TopEdge, Qt.Edge.BottomEdge):
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        elif edges in (Qt.Edge.TopEdge | Qt.Edge.LeftEdge, Qt.Edge.BottomEdge | Qt.Edge.RightEdge):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        else:
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+
+
+if sys.platform == "win32":
+    from ui_titlebar_windows import WindowDecoration, window_frame_result
+else:
+    WindowDecoration = QtWindowDecoration
+
+    def window_frame_result(window, title_bar, event_type, address):
         return None
-    message = wintypes.MSG.from_address(int(address))
-    kind = message.message
-    if kind not in (win32con.WM_NCCALCSIZE, win32con.WM_NCHITTEST, win32con.WM_NCPAINT, win32con.WM_NCACTIVATE):
-        return None
-    hwnd = message.hWnd
-    if kind == win32con.WM_NCPAINT:
-        return 0
-    if kind == win32con.WM_NCACTIVATE:
-        if win32gui.IsIconic(hwnd):
-            return None
-        # Update activation without asking Windows to redraw a non-client title bar.
-        return win32gui.DefWindowProc(hwnd, kind, message.wParam, -1)
-
-    maximized = bool(win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_MAXIMIZE)
-    if kind == win32con.WM_NCCALCSIZE:
-        # In both forms of NCCALCSIZE the first RECT is the proposed client area.
-        if maximized and not window.isFullScreen():
-            rect = wintypes.RECT.from_address(message.lParam)
-            monitor = win32api.MonitorFromRect((rect.left, rect.top, rect.right, rect.bottom),
-                                             win32con.MONITOR_DEFAULTTONEAREST)
-            rect.left, rect.top, rect.right, rect.bottom = win32api.GetMonitorInfo(monitor)["Work"]
-        return 0
-
-    if title_bar is None:
-        return None
-    if window.isFullScreen():
-        return win32con.HTCLIENT
-
-    screen_point = (c_short(win32api.LOWORD(message.lParam)).value,
-                    c_short(win32api.HIWORD(message.lParam)).value)
-    x, y = win32gui.ScreenToClient(hwnd, screen_point)
-    scale = window.devicePixelRatioF()
-    if not maximized:
-        _, _, width, height = win32gui.GetClientRect(hwnd)
-        margin = round(6 * scale)
-        horizontal = win32con.HTLEFT if x < margin else win32con.HTRIGHT if x >= width - margin else 0
-        vertical = win32con.HTTOP if y < margin else win32con.HTBOTTOM if y >= height - margin else 0
-        corners = {(win32con.HTLEFT, win32con.HTTOP): win32con.HTTOPLEFT,
-                   (win32con.HTRIGHT, win32con.HTTOP): win32con.HTTOPRIGHT,
-                   (win32con.HTLEFT, win32con.HTBOTTOM): win32con.HTBOTTOMLEFT,
-                   (win32con.HTRIGHT, win32con.HTBOTTOM): win32con.HTBOTTOMRIGHT}
-        if horizontal or vertical:
-            return corners.get((horizontal, vertical), horizontal or vertical)
-
-    point = title_bar.mapFrom(window, QPoint(int(x / scale), int(y / scale)))
-    return win32con.HTCAPTION if title_bar.can_drag_at(point) else win32con.HTCLIENT

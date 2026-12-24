@@ -1,12 +1,24 @@
+import base64
 from datetime import date
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from ai_support import DAILY_LIMIT, DailyQuota, cloud_answer, load_ai_config, local_answer, read_topics, save_ai_config
-from catalog import DEFAULT_AI_MODEL, VPNError, decode_catalog, decode_catalog_details, encrypt, validate_ai_model
+from ai_support import (DAILY_LIMIT, DailyQuota, cloud_answer, key_file, load_ai_config, local_answer,
+                        read_topics, save_ai_config)
+from catalog import (DEFAULT_AI_MODEL, VPNError, decode_catalog, decode_catalog_details, encrypt, protect,
+                     validate_ai_model)
+
+
+def memory_keyring():
+    store = Mock()
+    entries = {}
+    store.get_password.side_effect = lambda service, account: entries.get((service, account))
+    store.set_password.side_effect = lambda service, account, value: entries.update({(service, account): value})
+    return store
 
 
 class AISupportTests(unittest.TestCase):
@@ -26,15 +38,49 @@ class AISupportTests(unittest.TestCase):
             validate_ai_model("bad model\nname")
 
     def test_local_key_storage_is_encrypted_and_bound_to_source(self):
-        with TemporaryDirectory() as tmp:
+        # Windows still exercises DPAPI. Other platforms use a private in-memory store in tests.
+        with TemporaryDirectory() as tmp, patch("catalog._credential_store", return_value=memory_keyring()):
             path = Path(tmp)
             key = "sk-test-local-secret"
             save_ai_config(path, "source-a", key, "deepseek-v4-pro")
-            self.assertNotIn(key.encode(), (path / "ai-key.json.dpapi").read_bytes())
+            self.assertNotIn(key.encode(), key_file(path).read_bytes())
             self.assertEqual(load_ai_config(path, "source-a"), (key, "deepseek-v4-pro"))
             self.assertEqual(load_ai_config(path, "source-b"), ("", DEFAULT_AI_MODEL))
             save_ai_config(path, "source-a", "")
             self.assertEqual(load_ai_config(path, "source-a"), ("", DEFAULT_AI_MODEL))
+
+    def test_unix_credentials_reuse_the_native_key_and_reject_tampering(self):
+        for platform in ("darwin", "linux"):
+            store = memory_keyring()
+            with (self.subTest(platform=platform), patch.object(sys, "platform", platform),
+                  patch("catalog._credential_store", return_value=store)):
+                first = protect(b"example")
+                second = protect(b"example")
+                self.assertNotEqual(first, second)
+                self.assertEqual(protect(first.encode(), decode=True), b"example")
+                self.assertEqual(protect(second, decode=True), b"example")
+                store.set_password.assert_called_once()
+                self.assertEqual(len(base64.b64decode(store.set_password.call_args.args[2])), 32)
+                damaged = bytearray(base64.b64decode(first))
+                damaged[-1] ^= 1
+                with self.assertRaises(VPNError):
+                    protect(base64.b64encode(damaged), decode=True)
+                missing = memory_keyring()
+                with patch("catalog._credential_store", return_value=missing), self.assertRaises(VPNError):
+                    protect(first, decode=True)
+                missing.set_password.assert_not_called()
+
+    def test_locked_keyring_does_not_write_or_replace_credentials(self):
+        with (TemporaryDirectory() as tmp, patch.object(sys, "platform", "linux"),
+              patch("catalog._credential_store", side_effect=RuntimeError("locked"))):
+            path = Path(tmp)
+            with self.assertRaises(VPNError):
+                save_ai_config(path, "source", "sk-test-local-secret")
+            self.assertFalse(key_file(path).exists())
+            key_file(path).write_bytes(b"existing ciphertext")
+            with self.assertRaises(VPNError):
+                save_ai_config(path, "source", "sk-test-local-secret")
+            self.assertEqual(key_file(path).read_bytes(), b"existing ciphertext")
 
     def test_quota_is_persistent_and_rolls_over_on_next_local_day(self):
         with TemporaryDirectory() as tmp:

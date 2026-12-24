@@ -1,10 +1,8 @@
-"""Control the running Clash Verge core and own a reversible Windows proxy session."""
+"""Shared Mihomo controller, routing and reversible desktop proxy sessions."""
 from __future__ import annotations
 
-import ctypes as C
-from ctypes import wintypes
+from contextlib import ExitStack
 import http.client
-import io
 import ipaddress
 import json
 import os
@@ -19,21 +17,27 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode, urlsplit
 
-import pywintypes
 import requests
-import win32api
-import win32event
-import win32file
-import win32job
-import win32pipe
 import yaml
 
 from catalog import VPNError, atomic, direct_hosts, protect, url
+from platform_paths import APP_DIR, ASSETS, USER_DATA, WINDOWS
 
-VERGE_APP_ID = "io.github.clash-verge-rev.clash-verge-rev"
-VERGE_HOME = Path(os.environ["APPDATA"]) / VERGE_APP_ID
-LEGACY_DATA = Path(os.environ["LOCALAPPDATA"]) / "VPN-X"
-DATA = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+if WINDOWS:
+    import pywintypes
+    import win32api
+    from windows_runtime import PipeIO, attach_job, pipe_server_executable, win_proxy
+
+    VERGE_HOME = Path(os.environ["APPDATA"]) / "io.github.clash-verge-rev.clash-verge-rev"
+    CORE_ERRORS = (OSError, pywintypes.error)
+else:
+    import unix_proxy
+    import unix_runtime
+
+    CORE_ERRORS = (OSError,)
+
+LEGACY_DATA = USER_DATA
+DATA = APP_DIR if WINDOWS else ASSETS
 ACTIVE = "VPN-X 出口"
 NODE_PROVIDERS = ("vpnx-nodes-a", "vpnx-nodes-b")
 HIDDEN = "vx-managed-session"
@@ -45,85 +49,14 @@ LOCAL_NETWORKS = ("127.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16"
 GEO_ASSETS = ("geosite.dat", "Country.mmdb")
 
 
-class PipeIO(io.RawIOBase):
-    def __init__(self, path, timeout):
-        if not re.fullmatch(r"\\\\\.\\pipe\\verge-mihomo[-a-zA-Z0-9_]*", path):
-            raise VPNError("Clash Verge 的控制管道格式无效")
-        self.timeout = timeout
-        win32pipe.WaitNamedPipe(path, min(1500, int(timeout * 1000)))
-        self.handle = win32file.CreateFile(
-            path, 0xC0000000, 0, None, 3, 0x40000000, None)
-
-    def readable(self):
-        return True
-
-    def _run(self, op, buffer):
-        ov = pywintypes.OVERLAPPED()
-        ov.hEvent = win32event.CreateEvent(None, True, False, None)
-        try:
-            status, _ = op(self.handle, buffer, ov)
-            if status == 997 and win32event.WaitForSingleObject(
-                    ov.hEvent, int(self.timeout*1000)) != win32event.WAIT_OBJECT_0:
-                win32file.CancelIoEx(self.handle, ov)
-                try:
-                    win32file.GetOverlappedResult(self.handle, ov, True)
-                except pywintypes.error:
-                    pass
-                raise TimeoutError()
-            return win32file.GetOverlappedResult(self.handle, ov, True)
-        finally:
-            ov.hEvent.Close()
-
-    def readinto(self, out):
-        buf = win32file.AllocateReadBuffer(len(out))
-        try:
-            n = self._run(win32file.ReadFile, buf)
-        except pywintypes.error as e:
-            if e.winerror in (109, 232, 233):
-                return 0
-            raise
-        out[:n] = memoryview(buf)[:n]
-        return n
-
-    def send(self, data):
-        while data:
-            n = self._run(win32file.WriteFile, data)
-            if not n:
-                raise OSError("pipe write failed")
-            data = data[n:]
-
-    def makefile(self, mode):
-        return io.BufferedReader(self)
-
-    def close(self):
-        if not self.closed and hasattr(self, "handle"):
-            self.handle.Close()
-        super().close()
-
-
-def pipe_server_executable(handle):
-    kernel = C.WinDLL("kernel32", use_last_error=True)
-    get_pid = kernel.GetNamedPipeServerProcessId
-    get_pid.argtypes = (wintypes.HANDLE, C.POINTER(wintypes.ULONG))
-    pid = wintypes.ULONG()
-    if not get_pid(int(handle), C.byref(pid)):
-        raise C.WinError(C.get_last_error())
-    process = win32api.OpenProcess(0x1000, False, pid.value)
-    try:
-        query = kernel.QueryFullProcessImageNameW
-        query.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
-                          C.POINTER(wintypes.DWORD))
-        path = C.create_unicode_buffer(32768)
-        size = wintypes.DWORD(len(path))
-        if not query(int(process), 0, path, C.byref(size)):
-            raise C.WinError(C.get_last_error())
-        return Path(path.value).resolve()
-    finally:
-        process.Close()
+class ProxySetupError(VPNError):
+    """A local network configuration failure that another node cannot fix."""
 
 
 class Core:
     def __init__(self, *, pipe="", endpoint="", secret="", local_images=None):
+        if pipe and not WINDOWS:
+            raise VPNError("当前系统仅支持 Mihomo 本机 HTTP 接口")
         self.pipe, self.endpoint, self.secret = pipe, endpoint, secret or ""
         self.local_images = local_images
 
@@ -150,7 +83,7 @@ class Core:
                     r = session.request(method, self.endpoint + route, data=body, headers=headers,
                                         timeout=timeout, allow_redirects=False)
                     status, data = r.status_code, r.content
-        except (OSError, requests.RequestException, http.client.HTTPException, pywintypes.error):
+        except (*CORE_ERRORS, requests.RequestException, http.client.HTTPException):
             raise VPNError("无法连接 Clash Verge / Mihomo 本机接口") from None
         if not 200 <= status < 300:
             raise VPNError(f"Mihomo {method} {route.split('?')[0].split('/')[1]}：HTTP {status}")
@@ -188,13 +121,17 @@ class Core:
 
 
 def managed_exe():
-    return DATA / "clash" / "clash-verge.exe"
+    return DATA / "clash" / ("clash-verge.exe" if WINDOWS else "mihomo")
 
 
 def find_verge():
     exe = managed_exe()
-    core = exe.with_name("verge-mihomo.exe")
     folder = DATA.resolve() / "clash"
+    if not WINDOWS:
+        if not exe.is_file() or exe.resolve().parent != folder or not os.access(exe, os.X_OK):
+            raise VPNError("程序目录缺少可执行的 clash/mihomo，源码运行请先执行 python prepare_unix.py")
+        return exe
+    core = exe.with_name("verge-mihomo.exe")
     if (not exe.is_file() or not core.is_file()
             or any(p.resolve().parent != folder for p in (exe, core))):
         raise VPNError("程序目录缺少完整的 clash 文件夹，请将发布包完整解压")
@@ -222,7 +159,10 @@ def installer_version(package):
 
 def ensure_verge(log):
     exe = find_verge()
-    log(f"使用程序目录 clash 中的 Clash Verge {file_version(exe)}")
+    if WINDOWS:
+        log(f"使用程序目录 clash 中的 Clash Verge {file_version(exe)}")
+    else:
+        log("使用程序目录 clash 中的 Mihomo 内核")
     return exe
 
 
@@ -268,17 +208,29 @@ def connect_verge(log, exe=None, *, home=None, restore_legacy=False):
         time.sleep(0.4)
 
 
-def free_ports(count):
-    sockets = []
-    try:
+def free_ports(count, *, mixed=False):
+    # Mihomo closes its mixed TCP listener if binding the same UDP port
+    # fails. Windows can reserve different ranges for the two protocols.
+    ports = []
+    with ExitStack() as sockets:
         for _ in range(count):
-            s = socket.socket()
-            sockets.append(s)
-            s.bind(("127.0.0.1", 0))
-        return [s.getsockname()[1] for s in sockets]
-    finally:
-        for s in sockets:
-            s.close()
+            for attempt in range(32):
+                tcp = sockets.enter_context(socket.socket())
+                # A consecutive run of OS-assigned ports may all be reserved for UDP.
+                candidate = 0 if not attempt else 49152 + secrets.randbelow(16384)
+                try:
+                    tcp.bind(("127.0.0.1", candidate))
+                    port = tcp.getsockname()[1]
+                    if mixed:
+                        udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                        udp.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                ports.append(port)
+                break
+            else:
+                raise VPNError("未找到可用的本机监听端口")
+    return ports
 
 
 def _listener(name, port, group, credential):
@@ -288,20 +240,22 @@ def _listener(name, port, group, credential):
 
 class Bench:
     """Temporary loopback core; no TUN or system proxy changes."""
-    def __init__(self, verge_exe, log, *, purpose="连接测试", with_geo=False):
-        self.exe = verge_exe.with_name("verge-mihomo.exe")
+    def __init__(self, verge_exe, log, *, purpose="连接测试", with_geo=False, tun=False):
+        self.exe = verge_exe.with_name("verge-mihomo.exe") if WINDOWS else verge_exe
+        self.tun = tun
         self.log = log
         self.root = None
         self.process = None
         self.job = None
+        self.lease = None
         self.purpose = purpose
         self.with_geo = with_geo
-        if (not self.exe.is_file()
+        if (not self.exe.is_file() or (not WINDOWS and self.exe != managed_exe())
                 or self.exe.resolve().parent != DATA.resolve() / "clash"):
-            raise VPNError("找不到程序目录 clash 中的 verge-mihomo.exe")
+            raise VPNError("找不到程序目录 clash 中的 Mihomo 内核")
 
     def __enter__(self):
-        self.root = tempfile.TemporaryDirectory(prefix="bench-", dir=DATA)
+        self.root = tempfile.TemporaryDirectory(prefix="bench-", dir=DATA if WINDOWS else None)
         try:
             if self.with_geo:
                 for name in GEO_ASSETS:
@@ -318,19 +272,16 @@ class Bench:
                          "tun": {"enable": False}, "rules": ["MATCH,DIRECT"]}
             path = Path(self.root.name) / "bench.json"
             path.write_text(json.dumps(self.base), encoding="utf-8")
-            self.process = subprocess.Popen([str(self.exe), "-d", self.root.name, "-f", str(path)],
-                                            creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.job = win32job.CreateJobObject(None, "")
-            limits = win32job.QueryInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation)
-            limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            win32job.SetInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation, limits)
-            process = win32api.OpenProcess(0x0101, False, self.process.pid)
-            try:
-                win32job.AssignProcessToJobObject(self.job, process)
-            finally:
-                process.Close()
-            deadline = time.monotonic() + 9
+            if WINDOWS:
+                self.process = subprocess.Popen([str(self.exe), "-d", self.root.name, "-f", str(path)],
+                                                creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.job = attach_job(self.process)
+            else:
+                if self.tun:
+                    self.log("正在请求虚拟网卡权限，请确认系统授权提示")
+                self.process, self.lease = unix_runtime.start_core(self.exe, path.parent, self.tun)
+            deadline = time.monotonic() + (90 if self.tun else 9)
             while self.process.poll() is None and time.monotonic() < deadline:
                 try:
                     self.core.call("GET", "/version", timeout=1)
@@ -338,6 +289,8 @@ class Bench:
                     return self
                 except VPNError:
                     time.sleep(0.2)
+            if self.tun:
+                raise VPNError("虚拟网卡内核启动失败，请确认系统授权或在代理设置中选择系统代理")
             raise VPNError(f"{self.purpose}内核启动失败")
         except Exception:
             self.__exit__(None, None, None)
@@ -348,7 +301,10 @@ class Bench:
 
     def __exit__(self, *_):
         if self.process:
-            if self.process.poll() is None:
+            if not WINDOWS:
+                unix_runtime.stop_core(self.process, Path(self.root.name), self.lease)
+                self.lease = None
+            elif self.process.poll() is None:
                 self.process.terminate()
                 self.process.wait(timeout=5)
             self.process = None
@@ -358,49 +314,6 @@ class Bench:
         if self.root:
             self.root.cleanup()
             self.root = None
-
-
-class Value(C.Union):
-    _fields_ = [("number", C.c_uint32), ("text", C.c_void_p), ("time", C.c_uint64)]
-
-
-class Option(C.Structure):
-    _fields_ = [("id", C.c_uint32), ("value", Value)]
-
-
-class Options(C.Structure):
-    _fields_ = [("size", C.c_uint32), ("connection", C.c_wchar_p), ("count", C.c_uint32),
-                ("error", C.c_uint32), ("options", C.POINTER(Option))]
-
-
-def win_proxy(values=None):
-    """Read/set the LAN WinINet mode, server, bypass and PAC using native APIs."""
-    lib = C.WinDLL("wininet", use_last_error=True)
-    call = lib.InternetSetOptionW if values is not None else lib.InternetQueryOptionW
-    options = (Option * 4)(*(Option(i) for i in range(1, 5)))
-    prefs = Options(C.sizeof(Options), None, 4, 0, options)
-    if values is not None:
-        options[0].value.number = values[0]
-        buffers = [C.create_unicode_buffer(s or "") for s in values[1:]]
-        for opt, buf in zip(options[1:], buffers):
-            opt.value.text = C.cast(buf, C.c_void_p)
-        if not call(None, 75, C.byref(prefs), C.sizeof(prefs)):
-            raise VPNError("无法设置 Windows 系统代理")
-        lib.InternetSetOptionW(None, 39, None, 0)
-        lib.InternetSetOptionW(None, 37, None, 0)
-        return
-    size = C.c_uint32(C.sizeof(prefs))
-    if not call(None, 75, C.byref(prefs), C.byref(size)):
-        raise VPNError("无法读取 Windows 系统代理")
-    free = C.WinDLL("kernel32").GlobalFree
-    free.argtypes = (C.c_void_p,)
-    try:
-        return [options[0].value.number] + [
-            C.wstring_at(opt.value.text) if opt.value.text else "" for opt in options[1:]]
-    finally:
-        for opt in options[1:]:
-            if opt.value.text:
-                free(opt.value.text)
 
 
 def proxy_bypass(previous, direct):
@@ -482,7 +395,8 @@ def active_config(profiles, doc, settings, mixed, probe, token, *, geo, direct, 
 class Ownership:
     def __init__(self, log, *, data_dir=None):
         self.log = log
-        self.journal = (data_dir if data_dir is not None else DATA) / "restore.json.dpapi"
+        folder = data_dir if data_dir is not None else (DATA if WINDOWS else USER_DATA)
+        self.journal = folder / ("restore.json.dpapi" if WINDOWS else "restore.json")
         self.core = None
         self.probe = None
         self.group_keys = {}
@@ -496,23 +410,39 @@ class Ownership:
             self.headless.__exit__(None, None, None)
             self.headless = None
 
-    def prepare(self, exe):
+    def prepare(self, exe, *, tun=None):
         if exe.resolve() != managed_exe().resolve():
-            raise VPNError("只能使用程序目录 clash 中的 Clash Verge")
+            raise VPNError("只能使用程序目录 clash 中的内核")
+        if not WINDOWS:
+            # Subscription sync may change the network mode. Authorize only the
+            # final TUN session, never a short-lived node test.
+            if tun is None:
+                return
+            self.stop_headless()
+            self.headless = Bench(exe, self.log, purpose="Mihomo", with_geo=True, tun=tun).__enter__()
+            return
         if self.headless and self.headless.process.poll() is None:
             return
         self.stop_headless()
         try:
             self.headless = Bench(exe, self.log, purpose="Clash Verge", with_geo=True).__enter__()
             return
-        except (OSError, pywintypes.error, VPNError):
+        except (*CORE_ERRORS, VPNError):
             self.log("后台内核启动失败，改用 Clash Verge 窗口")
         connect_verge(self.log, exe)
 
     def begin(self, exe, profiles, settings):
         if self.journal.exists():
             self.restore()
-        self.prepare(exe)
+        self.prepare(exe, tun=not WINDOWS and settings["network"] == "tun")
+        try:
+            self._load_session(exe, profiles, settings)
+        except Exception:
+            if not WINDOWS and not self.journal.exists():
+                self.stop_headless()
+            raise
+
+    def _load_session(self, exe, profiles, settings):
         if self.headless:
             self.core = self.headless.core
             doc = self.headless.base
@@ -527,7 +457,7 @@ class Ownership:
             raise VPNError("当前内核已经被其他 VPN-X 会话接管，请先恢复 Clash Verge")
         selected = {name: p["now"] for name, p in existing.items()
                     if p.get("type") == "Selector" and p.get("now") in p.get("all", [])}
-        mixed, probe = free_ports(2)
+        mixed, probe = free_ports(2, mixed=True)
         token = secrets.token_urlsafe(20)
         geo = {name for name in GEO_ASSETS if (geo_home / name).is_file()}
         if len(geo) != len(GEO_ASSETS) and settings["mode"] == "rule":
@@ -546,14 +476,22 @@ class Ownership:
         self.session_id = "vx-session-" + secrets.token_hex(12)
         config["proxy-groups"].append({"name": self.session_id, "type": "select",
                                        "hidden": True, "proxies": [ACTIVE]})
-        before = win_proxy()
-        after = ([3, f"127.0.0.1:{mixed}", proxy_bypass(before[2], direct), ""]
-                 if settings["network"] == "system" else [1, "", "", ""])
-        entry = {"runtime": runtime, "mode": live["mode"], "tun": live.get("tun", {}).get("enable", False),
-                 "selected": selected, "before": before, "after": after, "marker": self.session_id,
-                 "headless": bool(self.headless), "local_clash": True}
-        atomic(self.journal, protect(json.dumps(entry).encode()).encode())
-        self.log("已保存 Clash Verge 运行配置、已选节点和 Windows 代理设置")
+        if WINDOWS:
+            before = win_proxy()
+            after = ([3, f"127.0.0.1:{mixed}", proxy_bypass(before[2], direct), ""]
+                     if settings["network"] == "system" else [1, "", "", ""])
+            entry = {"runtime": runtime, "mode": live["mode"], "tun": live.get("tun", {}).get("enable", False),
+                     "selected": selected, "before": before, "after": after, "marker": self.session_id,
+                     "headless": bool(self.headless), "local_clash": True}
+            atomic(self.journal, protect(json.dumps(entry).encode()).encode())
+            self.log("已保存 Clash Verge 运行配置、已选节点和 Windows 代理设置")
+        else:
+            before, after = unix_proxy.prepare_proxy(mixed, direct, enable=settings["network"] == "system")
+            # The Unix process is private and lease-bound. Only the desktop
+            # settings are needed for recovery. atomic() creates a 0600 file.
+            atomic(self.journal, json.dumps({"before": before, "after": after}).encode())
+            self.log("已保存系统代理设置")
+        self.before = before
         self.core.reload(config)
         if settings["mode"] == "rule":
             self.log("规则分流：本机、内网、国内域名/IP 和自定义例外直连")
@@ -669,6 +607,14 @@ class Ownership:
             self.core.select(ACTIVE, group)
 
     def enable(self):
+        try:
+            self._enable_network()
+        except VPNError as error:
+            if WINDOWS:
+                raise
+            raise ProxySetupError(str(error)) from error
+
+    def _enable_network(self):
         want_tun = self.network == "tun"
         if self.core.call("GET", "/configs").get("tun", {}).get("enable") != want_tun:
             self.core.call("PATCH", "/configs", {"tun": {"enable": want_tun}})
@@ -676,12 +622,28 @@ class Ownership:
         if (actual.get("mixed-port") != self.mixed or
                 actual.get("tun", {}).get("enable") != want_tun or actual.get("mode") != self.mode):
             raise VPNError("Mihomo 未成功启用所选的代理模式或虚拟网卡")
-        if win_proxy() != self.after:
-            win_proxy(self.after)
+        if WINDOWS:
+            if win_proxy() != self.after:
+                win_proxy(self.after)
+        else:
+            unix_proxy.set_proxy(self.before, self.after)
 
     def restore(self):
         if not self.journal.exists():
             return
+        if WINDOWS:
+            self._restore_windows()
+        else:
+            entry = json.loads(self.journal.read_bytes())
+            unix_proxy.restore_proxy(entry["before"], entry["after"])
+            self.stop_headless()
+        self.journal.unlink()
+        self.core = self.probe = self.session_id = None
+        self.group_keys = {}
+        self.latest_provider = self.selection = None
+        self.log("已关闭 VPN-X 代理并恢复 Windows 代理设置" if WINDOWS else "已关闭 VPN-X 代理并恢复系统代理设置")
+
+    def _restore_windows(self):
         entry = json.loads(protect(self.journal.read_bytes(), decode=True))
         # Restore our LAN setting even when the Verge process is no longer present.
         if win_proxy() == entry["after"]:
@@ -705,11 +667,6 @@ class Ownership:
             self.log("已恢复 Clash Verge 原配置和节点选择")
         elif client:
             self.log("Clash Verge 已载入其他配置；保留当前配置")
-        self.journal.unlink()
-        self.core = self.probe = self.session_id = None
-        self.group_keys = {}
-        self.latest_provider = self.selection = None
-        self.log("已关闭 VPN-X 代理并恢复 Windows 代理设置")
 
 
 def bundled_installer():

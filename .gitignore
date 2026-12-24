@@ -13,6 +13,8 @@ installers/*.exe
 /bench-*/
 /updates/
 /ai-key.json.dpapi
+/ai-key.json.enc
+/restore.json
 /ai-usage.json
 /.pass
 *.pem

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -353,11 +354,55 @@ def check_page_password(password, stored):
         return False
 
 
+def _credential_store():
+    # Select native backends explicitly. Never fall back to a plaintext keyring.
+    if sys.platform == "darwin":
+        from keyring.backends.macOS import Keyring
+    elif sys.platform == "linux":
+        from keyring.backends.SecretService import Keyring
+    else:
+        raise VPNError("当前平台没有可用的系统凭据库")
+    return Keyring()
+
+
+def _local_data_key(*, create):
+    service, account = "VPN-X", "local-data-key-v1"
+    try:
+        store = _credential_store()
+        encoded = store.get_password(service, account)
+        if encoded is None and create:
+            generated = AESGCM.generate_key(bit_length=256)
+            store.set_password(service, account, base64.b64encode(generated).decode("ascii"))
+            encoded = store.get_password(service, account)
+        key = base64.b64decode(encoded, validate=True)
+    except Exception:
+        # Secret Service and Keychain report unavailable or locked stores differently.
+        raise VPNError("无法访问系统凭据库，请检查钥匙串或 Secret Service 是否可用") from None
+    if len(key) != 32:
+        raise VPNError("系统凭据库中的 VPN-X 密钥无效")
+    return key
+
+
 def protect(value, *, decode=False):
-    import win32crypt
+    if sys.platform == "win32":
+        import win32crypt
+        if decode:
+            return win32crypt.CryptUnprotectData(base64.b64decode(value), None, None, None, 1)[1]
+        return base64.b64encode(win32crypt.CryptProtectData(value, "VPN-X", None, None, None, 1)).decode()
+
+    context = b"VPN-X local data v1"
     if decode:
-        return win32crypt.CryptUnprotectData(base64.b64decode(value), None, None, None, 1)[1]
-    return base64.b64encode(win32crypt.CryptProtectData(value, "VPN-X", None, None, None, 1)).decode()
+        try:
+            payload = base64.b64decode(value, validate=True)
+            if len(payload) < 12 + 16:
+                raise ValueError
+            cipher = AESGCM(_local_data_key(create=False))
+            return cipher.decrypt(payload[:12], payload[12:], context)
+        except (InvalidTag, ValueError):
+            raise VPNError("本机凭据解密失败，请重新同步加密目录") from None
+    nonce = secrets.token_bytes(12)
+    cipher = AESGCM(_local_data_key(create=True))
+    return base64.b64encode(nonce + cipher.encrypt(nonce, value, context)).decode("ascii")
 
 
 def atomic(path, data):

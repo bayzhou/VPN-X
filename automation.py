@@ -12,7 +12,8 @@ from catalog import (
     region_rank, request_data, url,
 )
 from subscription_refresh import download_subscription
-from verge import Bench, DATA, Ownership, ensure_verge, find_verge
+from platform_paths import USER_DATA, WINDOWS
+from verge import Bench, DATA, Ownership, ProxySetupError, ensure_verge, find_verge
 
 DEFAULTS = dict(PUBLIC_SETTINGS, proxy_settings_locked=False, **CatalogSource().settings())
 HEALTH_INTERVAL = 5 * 60
@@ -60,8 +61,8 @@ class Engine:
     def __init__(self, log, progress=None, *, data_dir=None):
         self.log = log
         self.progress = progress or (lambda *_: None)
-        self.data_dir = data_dir if data_dir is not None else DATA
-        self.own = Ownership(log, data_dir=data_dir)
+        self.data_dir = data_dir if data_dir is not None else (DATA if WINDOWS else USER_DATA)
+        self.own = Ownership(log, data_dir=self.data_dir)
         self.catalog = None
         self.imported_settings = {}
         self.imported_ai = None
@@ -552,6 +553,9 @@ class Engine:
                 else:
                     self.log("复测系统代理监听端口的出站连接")
                     request_data(self.settings["check"], proxy=f"http://127.0.0.1:{self.own.mixed}", limit=0)
+            except ProxySetupError:
+                # A desktop permission failure applies to every remaining candidate.
+                raise
             except VPNError as e:
                 self.log(f"{c.node.name}：验证失败：{e}")
                 continue

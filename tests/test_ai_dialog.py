@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,27 +8,54 @@ from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
-from ui_theme import light_palette
 from ui_transitions import PageTurnStack
-from vpn_x import STYLE, Window
+from vpn_x import Window
 
 
 class AIDialogTests(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication(["vpn-x-tests", "-platform", "offscreen"])
         self.app.setStyle("Fusion")
-        self.app.setPalette(light_palette())
         self.app.setFont(QFont("Microsoft YaHei UI", 10))
-        self.app.setStyleSheet(STYLE)
 
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         window = Window(Path(folder.name), start_background=False)
+        self.addCleanup(window.deleteLater)
         self.addCleanup(window.hide)
         window.show()
         window.open_ai()
         self.dialog = window.ai_dialog
         QTest.qWait(self.dialog.turn.motion.duration() + 70)
+
+    def test_theme_follows_system_until_overridden_and_survives_settings_saves(self):
+        window = self.dialog.window
+        self.assertTrue(window.theme_buttons["system"].isChecked())
+        hints = self.app.styleHints()
+        hints.colorSchemeChanged.emit(Qt.ColorScheme.Dark)
+        self.assertLess(self.app.palette().window().color().lightness(), 100)
+        self.assertGreater(self.dialog.input.palette().text().color().lightness(), 180)
+        self.dialog.input.setText("保留这条草稿")
+        QTest.mouseClick(window.theme_buttons["light"], Qt.MouseButton.LeftButton)
+        hints.colorSchemeChanged.emit(Qt.ColorScheme.Dark)
+        self.assertGreater(self.app.palette().window().color().lightness(), 200)
+        self.assertLess(self.dialog.input.palette().text().color().lightness(), 100)
+        self.assertEqual(self.dialog.input.text(), "保留这条草稿")
+
+        QTest.mouseClick(window.theme_buttons["dark"], Qt.MouseButton.LeftButton)
+        window.save_settings(window.settings())
+        stored = json.loads(window.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(stored["theme"], "dark")
+        self.assertNotIn("theme", window.settings())
+        reopened = Window(window.config_file.parent, start_background=False)
+        self.addCleanup(reopened.deleteLater)
+        self.assertTrue(reopened.theme_buttons["dark"].isChecked())
+        reopened.theme_buttons["system"].click()
+        hints.colorSchemeChanged.emit(Qt.ColorScheme.Light)
+        self.assertGreater(self.app.palette().window().color().lightness(), 200)
+        hints.colorSchemeChanged.emit(Qt.ColorScheme.Dark)
+        self.assertLess(self.app.palette().window().color().lightness(), 100)
+        self.assertEqual(json.loads(window.config_file.read_text(encoding="utf-8"))["theme"], "system")
 
     def test_first_open_keeps_welcome_bubble_at_content_height(self):
         bubbles = self.dialog.chat.findChildren(QWidget, "aiBubble")

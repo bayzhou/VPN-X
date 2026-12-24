@@ -14,47 +14,6 @@ from ui_icons import stroke_icon
 from ui_transitions import PageTurn, PageTurnStack
 
 
-POPUP_STYLE = """
-QDialog#aiDialog { background:transparent; }
-QWidget#aiShell { background:#fff; border:1px solid #e5e5e5; border-radius:18px; }
-QLabel#aiTitle { color:#0d0d0d; font-size:17px; font-weight:700; }
-QLabel#aiMeta { color:#5d5d5d; font-size:11px; }
-QPushButton#aiGuide, QPushButton#aiClose {
-    background:#f4f4f4; border:1px solid transparent; border-radius:9px;
-    color:#262626; padding:4px 8px; font-weight:550;
-}
-QPushButton#aiClose { padding:0; }
-QPushButton#aiGuide:hover, QPushButton#aiClose:hover { background:#e9e9e9; }
-QPushButton#aiGuide:focus, QPushButton#aiClose:focus { border-color:#767676; }
-QScrollArea#aiTranscript, QWidget#aiChatViewport, QWidget#aiMessages {
-    background:transparent; border:0;
-}
-QWidget#aiBubble { background:#f2f2f2; border-radius:10px; }
-QWidget#aiBubble[mine="true"] { background:#e9e9e9; }
-QLabel#aiSender { color:#5d5d5d; font-size:11px; font-weight:600; }
-QTextEdit#aiMessage {
-    background:transparent; border:0;
-    selection-background-color:#d5d5d5; selection-color:#0d0d0d;
-}
-QPushButton#aiExpand {
-    background:transparent; color:#5d5d5d; border:1px solid transparent;
-    border-radius:5px; padding:1px 3px; min-height:0; font-size:11px; font-weight:600;
-}
-QPushButton#aiExpand:hover { background:#e2e2e2; }
-QPushButton#aiExpand:focus { border-color:#767676; }
-QTextBrowser#aiGuideText {
-    background:#f7f7f7; border:0; border-radius:12px; padding:10px;
-    selection-background-color:#e5e5e5; selection-color:#0d0d0d;
-}
-QLineEdit#aiInput { background:#fff; border:1px solid #dedede; border-radius:10px; padding:8px 10px; }
-QLineEdit#aiInput:focus { border-color:#767676; }
-QPushButton#aiSend { background:#0d0d0d; color:#fff; border:0; border-radius:10px; padding:7px 14px; }
-QPushButton#aiSend:hover { background:#2f2f2f; }
-QPushButton#aiSend:pressed { background:#000; }
-QPushButton#aiSend:disabled { background:#eeeeee; color:#767676; }
-"""
-
-
 class AnswerThread(QThread):
     answer = Signal(str, bool)
 
@@ -133,7 +92,6 @@ class AIDialog(QDialog):
         self.setWindowTitle("VPN-X AI")
         self.setObjectName("aiDialog")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setStyleSheet(POPUP_STYLE)
         self.resize(440, 510)
         self.setMinimumSize(320, 320)
         self.restore_with_window = False

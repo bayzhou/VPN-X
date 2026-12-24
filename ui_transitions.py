@@ -113,7 +113,7 @@ class PageTurn(QWidget):
         painter.save()
         painter.setClipPath(flat, Qt.ClipOperation.IntersectClip)
         if not self.corner_radius:
-            painter.fillRect(page, QColor("#ffffff"))
+            painter.fillRect(page, self.palette().window())
         painter.drawPixmap(page, self.sheet, QRectF(self.sheet.rect()))
         painter.restore()
 
@@ -128,10 +128,11 @@ class PageTurn(QWidget):
             fold.quadTo(point(top - curl * 0.49, curl * 0.09), point(top, 0))
             fold.closeSubpath()
             paper = QLinearGradient(point(crease - curl, 0), point(crease + curl * 0.19, 0))
-            paper.setColorAt(0, QColor("#dcdcdc"))
-            paper.setColorAt(0.37, QColor("#fcfcfc"))
-            paper.setColorAt(0.72, QColor("#f1f1f1"))
-            paper.setColorAt(1, QColor("#cbcbcb"))
+            palette = self.palette()
+            paper.setColorAt(0, palette.mid().color())
+            paper.setColorAt(0.37, palette.window().color())
+            paper.setColorAt(0.72, palette.button().color())
+            paper.setColorAt(1, palette.dark().color())
             painter.fillPath(fold, paper)
         painter.end()
 
